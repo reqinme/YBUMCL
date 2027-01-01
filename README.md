@@ -1,107 +1,44 @@
-<div align="center">
+# YBUMCL · 延边大学《我的世界》启动器
 
-<img src="static/logo.png" width="128" height="128" alt="YBUMCL logo">
+[下载 Windows 版](https://github.com/reqinme/YBUMCL/releases/latest) · [反馈问题](https://github.com/reqinme/YBUMCL/issues) · [English](README.en.md)
 
-# YBUMCL
+打开 YBUMCL，迎面就是用方块搭起来的延边大学校门。
 
-**A portable Minecraft launcher for Windows.**
+YBUMCL 是一款 Windows 上的 Minecraft Java 版启动器，免安装。如果你是从别的启动器换过来的，原来的 `.minecraft` 可以接着用。
 
-[English](README.md) | [简体中文](README.zh_CN.md)
+| [经典模式](.github/images/classic.png) | [环形模式](.github/images/orbit.png) |
+| :---: | :---: |
+| ![经典模式，右下角可以切换版本和启动游戏](.github/images/classic.png) | ![环形模式，圆盘里可以切换版本和账户](.github/images/orbit.png) |
 
-</div>
+图里的「社团生存服」是用来演示的。在 **设置 → 外观** 里选「环形模式」，就能切到右边的界面。把鼠标放在左侧菜单上滚动，找到想去的页面后点一下。右侧的分类菜单用法也一样。拖住圆盘上方的 YBUMCL 字样就能移动窗口。
 
-## Overview
+## 第一次打开
 
-YBUMCL is a Minecraft launcher for Windows built with Tauri, SvelteKit and Rust. It is distributed as a single executable and requires no installation. Settings, logs and the game directory are created in the same folder as the executable, so the folder can be copied to another computer and continue to work without reconfiguration.
+去 [Releases](https://github.com/reqinme/YBUMCL/releases/latest) 下载 `YBUMCL-版本号.exe`，单独建个文件夹放它。启动器默认把配置和游戏放在自己旁边，所以最好先把它挪出「下载」文件夹。
 
-## Installation
+- **已经装过游戏**，打开「版本」，看看左边有没有你在用的游戏目录。没找到就点「添加文件夹」，选包含 `versions` 的那一层。
+- **从头开始玩**，打开「下载」选 Minecraft 版本。玩原版直接装就行。要进模组服，先问一下服主用的是哪个游戏版本和加载器，或者直接拿服里的整合包。
 
-Requirements: Windows 10 or 11 (64-bit) and the WebView2 runtime, which is included in most current systems.
+接着去「账户」登录，回到主页点「启动游戏」。可以用微软账户、离线账户，也可以添加第三方登录服务器。进服时按服务器的要求选。
 
-1. Download the latest `YBUMCL-*.exe` from [Releases](https://github.com/reqinme/YBUMCL/releases).
-2. Place the executable in any folder and run it.
-3. On first start, the following files and folders are created next to the executable:
+启动器支持 64 位 Windows 10 和 11，需要 WebView2。游戏用的 Java 会自动查找。找不到合适的版本时，可以在 **设置 → 游戏 → 默认 Java** 里手动选 `java.exe`。
 
-```
-YBUMCL.exe
-ybumcl.cfg       # records the name of the data folder
-YBUMCL/          # settings, logs and caches
-.minecraft/      # created after the first installation; portable
-```
+## 和朋友一起玩
 
-Java is detected automatically from `JAVA_HOME`, `PATH`, vendor installation directories and the runtime folder of the official launcher. If no suitable runtime is found, a `java.exe` can be selected manually in Settings.
+**同一个版本，想装两套模组？** 可以把两份游戏分别取名叫「社团生存服」和「单人生存」，都用独立目录。这样给单人存档加模组时，就不会动到进服用的那一份。下次点主页上的版本名就能切换。
 
-## Features
+**下载模组时，顺手看看它还缺什么。** 在「下载」里搜 Modrinth 或 CurseForge，选好要装到哪一份游戏里。「模组与前置」会列出必需和可选的前置，点开其中一项就能选它的版本。
 
-### Version installation
+**想把这套配置发给朋友？** 进入版本详情的「导出」，勾好要分享的文件。朋友已经有支持 Modrinth 整合包的启动器，就取消勾选「把启动器一起打进去」，直接分享 `.mrpack`。勾上这一项，导出的 `.zip` 里会多一份 `YBUMCL.exe`。
 
-Vanilla Minecraft is supported, together with Forge, NeoForge, Fabric, Quilt, Cleanroom, LiteLoader and OptiFine. Loader versions are listed from newest to oldest, with release and beta builds distinguished.
+## 更新和搬家
 
-Forge 1.13+, NeoForge, Fabric and Quilt are installed by the launcher itself. It reads `install_profile.json` and `version.json`, merges them into a single library list and executes the processors without invoking the official installer. Only OptiFine and Cleanroom still use their own installers.
+更新时先退出启动器，把新版 `.exe` 放回原来的文件夹。默认情况下，旁边的 `YBUMCL` 存放设置、账户和日志，`.minecraft` 存放游戏。换电脑时记得把这两个文件夹一起带走。自己另外添加的游戏目录需要单独复制。
 
-Installations run as tasks that can be paused, resumed or cancelled, and several installations may run concurrently, including two installations of the same version.
+如果游戏闪退了，先到 **日志 → 游戏日志** 选中刚才启动的那一份游戏。来 [Issues](https://github.com/reqinme/YBUMCL/issues) 反馈时，请写上启动器版本、游戏版本、加载器和出错前做了什么。贴日志前记得遮住个人信息。
 
-### Downloads
+## 致谢
 
-Modrinth and CurseForge are queried together. Mods, resource packs, shader packs, data packs, worlds and modpacks report actual transferred bytes, speed and remaining time.
+启动器的下载、版本管理和界面设计参考了 [PCL2](https://github.com/Meloong-Git/PCL)、[PCL-CE](https://github.com/PCL-Community/PCL-CE)、[HMCL](https://github.com/HMCL-dev/HMCL) 和 [SJMCL](https://github.com/UNIkeEN/SJMCL)。感谢这些项目的开发者，也感谢 [BMCLAPI](https://bmclapi2.bangbang93.com/) 和各镜像站的维护者。
 
-Mojang's own hosts are always preferred; mirrors serve the remaining traffic; BMCLAPI requests are limited per host. Files that fail are retried once at the end of the batch. Modpacks install in one step and create their instance automatically; world archives are extracted into the instance's `saves` directory.
-
-### Instances
-
-An instance is a single folder under `versions/`, containing the merged version JSON, the client jar and its own `mods`, `saves` and `config`. The vanilla base used during installation is moved to `cache/vanilla/<version>`, so the version list contains only installed instances.
-
-The instance page provides thirteen tabs: Overview, Settings, Modify, Export, Saves, Screenshots, Mods, Resource packs, Shader packs, Projection, Servers, Logs and Crash reports.
-
-- **Modify** changes the game version or loader in place while preserving mods, saves and configuration.
-- **Export** packages the instance as a zip archive with a `manifest.json`.
-- **Overview** manages the icon, name, description, categories, pin state and launch count.
-- **Advanced management** provides launch-script export, game testing, file verification, reset, core patching and instance deletion. Deletion moves the folder to the recycle bin unless Shift is held.
-- **Mods** scans, enables, disables and deletes mods, imports dropped `.jar` files and checks Modrinth and CurseForge for updates.
-
-The version list can be sorted by installation order, name, game version, loader or last launch. The selection is stored per game folder. Pinned instances are listed first, and the sidebar on the home page uses the same order.
-
-### Game folders
-
-Game folders can be added, removed, renamed and reordered in the sidebar. Each folder maintains its own version list, filters, categories and sort order. The selected folder is shared by the version page, the sidebar and the download destination.
-
-### Accounts
-
-Offline accounts, Microsoft accounts with device-code login and authlib-injector servers are supported. Skins may come from Mojang or LittleSkin; avatars are composed from the skin's face and hat layer so the silhouette follows the skin. Accounts can be reordered by dragging the handle, and clicking the selected account clears the selection. Every source keeps its own order.
-
-### Logs and crash reports
-
-`logs/launcher.log` is rotated and five files are retained. Each launch writes a separate log under `logs/runs/` with an accompanying `index.json`, so concurrent instances do not share output.
-
-Crashes are matched against 60 built-in rules and reported in the log page and in a dialog. An error report can be exported as a zip containing the run log, launcher logs, game log, the latest crash report, the version JSON, system information and a `LatestLaunch.bat` for reproduction.
-
-### Interface
-
-The install button turns into a ball of light that travels to the download indicator in the top bar; the colour is configurable in Settings → Appearance.
-
-Back navigation follows the page hierarchy (category → overview → version list → home), restores scroll positions, excludes dialogs from the history and supports Esc and Alt+←.
-
-## Files
-
-| Path | Contents |
-| --- | --- |
-| `YBUMCL/settings.json` | launcher settings |
-| `YBUMCL/accounts.json` | accounts and skins |
-| `YBUMCL/logs/` | `launcher.log` and one log per launch under `runs/` |
-| `.minecraft/versions/<id>/` | an instance |
-| `.minecraft/cache/vanilla/<version>/` | vanilla base shared by installations |
-| `.minecraft/libraries/`, `assets/` | shared libraries and assets |
-
-## Acknowledgements
-
-The design of this launcher was informed by existing launchers. The downloader, the version layout and parts of the interface draw on ideas from [PCL2](https://github.com/Meloong-Git/PCL), [PCL-CE](https://github.com/PCL-Community/PCL-CE), [HMCL](https://github.com/HMCL-dev/HMCL) and [SJMCL](https://github.com/UNIkeEN/SJMCL). Thanks to their authors for making their work available.
-
-Downloads rely on [BMCLAPI](https://bmclapi2.bangbang93.com/) and its mirror operators. Thanks to them for keeping the files reachable.
-
-## License
-
-YBUMCL is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
-
-YBUMCL is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
-
-A copy of the license is included in the file [LICENSE](LICENSE).
+[延边大学方块同好会](https://ybumua.homes/) · [GPL-3.0-or-later](LICENSE)
