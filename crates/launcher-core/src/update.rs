@@ -21,16 +21,18 @@ pub struct ReleaseInfo {
 
 /// 读最新 Release；网络或解析失败时返回原因。
 pub fn latest_release(current: &str) -> Result<ReleaseInfo, String> {
-    let client = crate::proxy::apply(reqwest::blocking::Client::builder())
-        .user_agent(crate::user_agent())
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|error| format!("无法创建 HTTP 客户端：{error}"))?;
+    use crate::proxy::SendVia;
+    let client = crate::proxy::Pool::new(|| {
+        reqwest::blocking::Client::builder()
+            .user_agent(crate::user_agent())
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(20))
+    })
+    .map_err(|error| format!("无法创建 HTTP 客户端：{error}"))?;
     let response = client
         .get(RELEASES)
         .header("Accept", "application/vnd.github+json")
-        .send()
+        .via(&client)
         .map_err(|error| format!("连不上 GitHub：{error}"))?;
     if !response.status().is_success() {
         return Err(format!("GitHub 返回 HTTP {}", response.status().as_u16()));

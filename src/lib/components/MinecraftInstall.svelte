@@ -1,4 +1,7 @@
 <script lang="ts">
+  import OrbitFieldIcon from "./OrbitFieldIcon.svelte";
+  import { orbit } from "$lib/orbit.svelte";
+  let choosingVersion = $state(false);
   // 安装界面：版本列表 + 加载器（多选，跟下载页同一套规则）+ 实例名 + 安装。
   // 下载页用它建新实例；实例详情的「修改」页用它原地换版本/加载器（名字锁死、overwrite）。
   import Dropdown from "./Dropdown.svelte";
@@ -438,6 +441,7 @@
 </script>
 
 <div class="install">
+  {#if !orbit.enabled || choosingVersion}
   <section class="list">
     <div class="tools">
       <input class="search" placeholder="搜索版本…" bind:value={query} />
@@ -460,7 +464,7 @@
           <button
             class="ver-item"
             class:active={pickedVersion === entry.id}
-            onclick={() => pickVersion(entry.id)}
+            onclick={() => { pickVersion(entry.id); choosingVersion=false; }}
           >
             <img
               class="ver-icon"
@@ -477,7 +481,12 @@
     </ul>
   </section>
 
+  {/if}
+  {#if !orbit.enabled || !choosingVersion}
   <section class="detail">
+    {#if orbit.enabled}
+      <button class="btn" onclick={()=>choosingVersion=true} disabled={busy}>选择其他版本</button>
+    {/if}
     <header class="ver-head">
       <img class="ver-big" src={pickedIcon} alt="" />
       <div class="ver-info">
@@ -516,7 +525,8 @@
         {/each}
       </div>
       {#each chosen as kind (kind)}
-        <div class="loader-row">
+        <div class="loader-row orbit-field">
+          <OrbitFieldIcon name="box" />
           <span class="loader-name">{LOADER_NAME[kind]}</span>
           {#if failed[kind]}
             <span class="loader-state">未拉取到</span>
@@ -537,7 +547,8 @@
       {/each}
     </div>
 
-    <label class="field">
+    <label class="field orbit-field">
+      <OrbitFieldIcon name="folder" />
       <span class="label">实例名</span>
       <input bind:value={name} readonly={Boolean(lockedName)} />
     </label>
@@ -548,6 +559,7 @@
       </button>
     </div>
   </section>
+  {/if}
 </div>
 
 <ConfirmDialog

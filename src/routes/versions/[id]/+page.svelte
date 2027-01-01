@@ -1,5 +1,6 @@
 <script lang="ts">
   import Segmented from "$lib/components/Segmented.svelte";
+  import OrbitFieldIcon from "$lib/components/OrbitFieldIcon.svelte";
   import Dropdown from "$lib/components/Dropdown.svelte";
   import ConfirmDialog from "$lib/components/ConfirmDialog.svelte";
   import FileBrowser from "$lib/components/FileBrowser.svelte";
@@ -1271,7 +1272,7 @@
     try {
       await startVersion(version);
     } catch (e) {
-      showError("启动失败", "游戏没有起来，看日志里的最后几行。", String(e), "game");
+      showError("启动失败", "游戏没有起来，看日志里的最后几行。", String(e), "game", version ?? undefined);
     } finally {
       busy = "";
     }
@@ -1333,7 +1334,7 @@
     try {
       await startVersion(version);
     } catch (e) {
-      showError("测试游戏失败", "游戏没有起来，看日志里的最后几行。", String(e), "game");
+      showError("测试游戏失败", "游戏没有起来，看日志里的最后几行。", String(e), "game", version ?? undefined);
     } finally {
       busy = "";
     }
@@ -1989,6 +1990,9 @@ function loaderKey(name: string): InstanceLoader["loader"] {
     return () => registerDetailBack(null);
   });
 
+  import { orbit, menu } from "$lib/orbit.svelte";
+  $effect(() => menu(TABS,tab,switchTab));
+
   async function switchTab(next: Tab) {
     tab = next;
     if (next === "servers") await loadServers();
@@ -2105,6 +2109,7 @@ function loaderKey(name: string): InstanceLoader["loader"] {
   }
 
   onMount(() => {
+    if (page.url.searchParams.get("tab") === "mods") tab = "mods";
     void load();
     void api
       .loadSettings()
@@ -2198,7 +2203,7 @@ function loaderKey(name: string): InstanceLoader["loader"] {
 </header>
 
 {#if version}
-  <nav class="tabs">
+  {#if !orbit.enabled}<nav class="tabs">
     <Segmented
       block
       bind:value={tab}
@@ -2206,7 +2211,7 @@ function loaderKey(name: string): InstanceLoader["loader"] {
       options={TABS.map((item) => ({ value: item.id, label: item.label }))}
       onchange={(next) => void switchTab(next as Tab)}
     />
-  </nav>
+  </nav>{/if}
 
   {#if tab === "overview"}
     {#if version.pack}
@@ -2608,7 +2613,8 @@ function loaderKey(name: string): InstanceLoader["loader"] {
       <section class="scard">
         <h3>启动选项</h3>
         <div class="grid">
-          <label class="field">
+          <label class="field orbit-field">
+            <OrbitFieldIcon name="box" />
             <span>版本隔离</span>
             <Dropdown
               value={form.isolated ? "on" : "off"}
@@ -2624,11 +2630,12 @@ function loaderKey(name: string): InstanceLoader["loader"] {
             />
           </label>
           <label
-            class="field wide"
+            class="field wide orbit-field"
             onmouseenter={(event) => showTip(event, TITLE_TIP)}
             onmousemove={moveTip}
             onmouseleave={hideTip}
           >
+            <OrbitFieldIcon name="window" />
             <span>游戏窗口标题</span>
             <input
               type="text"
@@ -2643,11 +2650,12 @@ function loaderKey(name: string): InstanceLoader["loader"] {
             />
           </label>
           <label
-            class="field"
+            class="field orbit-field"
             onmouseenter={(event) => showTip(event, INFO_TIP)}
             onmousemove={moveTip}
             onmouseleave={hideTip}
           >
+            <OrbitFieldIcon name="file" />
             <span>自定义信息</span>
             <input
               type="text"
@@ -2661,7 +2669,8 @@ function loaderKey(name: string): InstanceLoader["loader"] {
               onblur={() => void flush()}
             />
           </label>
-          <label class="field wide">
+          <label class="field wide orbit-field">
+            <OrbitFieldIcon name="java" />
             <span>游戏 Java</span>
             <Dropdown
               value={form.javaAuto ? "@auto" : form.javaPath}
@@ -2735,7 +2744,8 @@ function loaderKey(name: string): InstanceLoader["loader"] {
           </p>
         {:else}
           <div class="grid">
-            <label class="field">
+            <label class="field orbit-field">
+              <OrbitFieldIcon name="cpu" />
               <span>最大内存（MB）</span>
               <input
                 type="number"
@@ -2750,7 +2760,8 @@ function loaderKey(name: string): InstanceLoader["loader"] {
                 onblur={() => void flush()}
               />
             </label>
-            <label class="field">
+            <label class="field orbit-field">
+              <OrbitFieldIcon name="cpu" />
               <span>初始内存（MB，0 表示同最大）</span>
               <input
                 type="number"
@@ -2794,7 +2805,8 @@ function loaderKey(name: string): InstanceLoader["loader"] {
             </div>
           </div>
         {/if}
-        <label class="field wide">
+        <label class="field wide orbit-field">
+          <OrbitFieldIcon name="memory" />
           <span>启动前内存优化</span>
           <Dropdown
             value={String(form.memoryOptimize)}
@@ -2820,7 +2832,8 @@ function loaderKey(name: string): InstanceLoader["loader"] {
       <section class="scard">
         <h3>服务器</h3>
         <div class="grid">
-          <label class="field wide">
+          <label class="field wide orbit-field">
+            <OrbitFieldIcon name="shield" />
             <span>限制验证方式</span>
             <Dropdown
               value={String(form.loginRequire)}
@@ -2837,7 +2850,8 @@ function loaderKey(name: string): InstanceLoader["loader"] {
               }}
             />
           </label>
-          <label class="field wide">
+          <label class="field wide orbit-field">
+            <OrbitFieldIcon name="server" />
             <span>自动进入服务器</span>
             <input
               type="text"
@@ -2885,7 +2899,8 @@ function loaderKey(name: string): InstanceLoader["loader"] {
               onblur={() => void flush()}
             ></textarea>
           </label>
-          <label class="field wide">
+          <label class="field wide orbit-field">
+            <OrbitFieldIcon name="folder" />
             <span>Classpath 头部附加</span>
             <input
               type="text"
@@ -2898,7 +2913,8 @@ function loaderKey(name: string): InstanceLoader["loader"] {
               onblur={() => void flush()}
             />
           </label>
-          <label class="field wide">
+          <label class="field wide orbit-field">
+            <OrbitFieldIcon name="terminal" />
             <span>启动前执行命令</span>
             <input
               type="text"
@@ -2913,7 +2929,7 @@ function loaderKey(name: string): InstanceLoader["loader"] {
             />
           </label>
         </div>
-        <label class="check">
+        <label class="check orbit-field">
           <input
             type="checkbox"
             checked={form.preLaunchWait}
@@ -2922,9 +2938,10 @@ function loaderKey(name: string): InstanceLoader["loader"] {
               void flush();
             }}
           />
+          <OrbitFieldIcon name="terminal" />
           等启动前命令跑完
         </label>
-        <label class="check">
+        <label class="check orbit-field">
           <input
             type="checkbox"
             checked={form.ignoreJavaWarning}
@@ -2933,9 +2950,10 @@ function loaderKey(name: string): InstanceLoader["loader"] {
               void flush();
             }}
           />
+          <OrbitFieldIcon name="java" />
           忽略 Java 兼容性警告
         </label>
-        <label class="check">
+        <label class="check orbit-field">
           <input
             type="checkbox"
             checked={form.skipFileCheck}
@@ -2944,9 +2962,10 @@ function loaderKey(name: string): InstanceLoader["loader"] {
               void flush();
             }}
           />
+          <OrbitFieldIcon name="shield" />
           关闭文件校验
         </label>
-        <label class="check">
+        <label class="check orbit-field">
           <input
             type="checkbox"
             checked={form.debugLog4j}
@@ -2955,6 +2974,7 @@ function loaderKey(name: string): InstanceLoader["loader"] {
               void flush();
             }}
           />
+          <OrbitFieldIcon name="file" />
           使用调试级别 log4j 配置文件
         </label>
       </section>
@@ -3604,6 +3624,19 @@ function loaderKey(name: string): InstanceLoader["loader"] {
 </div>
 
 <style>
+  :global(.orbit) .route { overflow-y:auto; min-height:0; height:100%; }
+  :global(.orbit) .route :is(.grid,.strip,.head,.row) { flex-wrap:wrap; }
+  :global(.orbit) .route .grid { grid-template-columns:minmax(0,1fr); }
+  :global(.orbit) .route .panel { padding:10px 4px; }
+  :global(.orbit) .route :is(.mod-row,.pack-row,.file) { padding-block:var(--orbit-pad); gap:var(--orbit-gap); }
+  :global(.orbit) .route .fill { overflow:auto; }
+  :global(.orbit) .route .fill :global(:is(.install,.wrap,.cols)) {
+    display:block; flex:none; min-height:0;
+  }
+  :global(.orbit) .route .fill :global(:is(.list,.side,.detail)) {
+    background:none; border:0; overflow:visible; padding:6px;
+  }
+
   .btn.primary {
     position: relative;
     overflow: hidden;

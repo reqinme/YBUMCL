@@ -187,8 +187,9 @@
     java: "runtime",
   };
 
-  /// 每次进页面都从便捷功能开始，不记上次看的分类。
-  let view = $state<CategoryId>("pinned");
+  import { menu, initialSection, orbit } from "$lib/orbit.svelte";
+  let view = $state<CategoryId>(initialSection("toolbox", CATEGORIES, "pinned"));
+  $effect(() => menu(CATEGORIES,view,id => view=id,"toolbox"));
   let settings = $state<Settings | null>(null);
   const pins = $derived(settings?.toolboxPins ?? []);
 
@@ -227,7 +228,7 @@
 </div>
 
 <div class="layout">
-  <aside class="rail">
+  {#if !orbit.enabled}<aside class="rail">
     {#each CATEGORIES as category (category.id)}
       <button
         class="rail-item"
@@ -237,11 +238,16 @@
         {category.title}
       </button>
     {/each}
-  </aside>
+  </aside>{/if}
 
   <div class="cards">
     {#if view === "pinned" && pins.length === 0}
-      <p class="dim empty">便捷功能里现在还没有卡片。请前往其他分类里添加。</p>
+      <div class="empty">
+        <h2>添加常用工具</h2>
+        <p class="dim">打开工具标题旁的开关，就能在这里直接使用。</p>
+        <button class="btn" onclick={() => view = "storage"}>存储与清理</button>
+        <button class="btn" onclick={() => view = "runtime"}>Java 运行环境</button>
+      </div>
     {/if}
     {#if show("disk")}
     <section class="panel">
@@ -400,6 +406,24 @@
 </div>
 
 <style>
+  :global(.orbit) .shell :is(.usage-row,.clean-row,.cache-row,.java-row) {
+    grid-template-columns:minmax(0,1fr) auto; gap:3px 12px;
+    padding-block:var(--orbit-pad); font-size:var(--orbit-body);
+  }
+  :global(.orbit) .shell .usage-bar { grid-column:1; grid-row:2; }
+  :global(.orbit) .shell .usage-size { grid-column:2; grid-row:1; }
+  :global(.orbit) .shell .cache-row { grid-template-columns:minmax(0,1fr) auto auto; }
+  :global(.orbit) .shell .cache-count { grid-column:2; grid-row:2; text-align:right; }
+  :global(.orbit) .shell .cache-row .btn { grid-column:3; grid-row:1 / 3; }
+  :global(.orbit) .shell .clean-row { grid-template-columns:minmax(0,1fr) auto auto; }
+  :global(.orbit) .shell .clean-main { grid-row:1 / 3; }
+  :global(.orbit) .shell .clean-files { grid-row:2; grid-column:2; }
+  :global(.orbit) .shell .clean-row .btn { grid-column:3; grid-row:1 / 3; }
+  :global(.orbit) .shell .java-path { grid-row:2; }
+  :global(.orbit) .shell .java-row .btn { grid-column:2; grid-row:1 / 3; }
+  :global(.orbit) .shell :is(.panel-head,.actions,.title-row) { flex-wrap:wrap; }
+  :global(.orbit) .shell .panel { padding:10px 2px; overflow-wrap:anywhere; }
+
   .shell {
     display: flex;
     flex-direction: column;
@@ -453,8 +477,10 @@
     gap: 10px;
   }
   .empty {
-    padding: 18px 2px;
+    text-align:center; padding:18px 2px;
   }
+  .empty p { margin:6px 0 14px; }
+  .empty button + button { margin-left:6px; }
   .page-head {
     display: flex;
     align-items: center;

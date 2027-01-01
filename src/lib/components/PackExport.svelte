@@ -1,4 +1,5 @@
 <script lang="ts">
+  import OrbitFieldIcon from "./OrbitFieldIcon.svelte";
   import { onMount } from "svelte";
   import { api, type ExportOptionView } from "$lib/api";
   import { announce, beginTask, endTask, setTaskOutput } from "$lib/tasks.svelte";
@@ -297,26 +298,31 @@
     </div>
 
     <div class="side">
-      <label class="field">
+      <label class="field orbit-field">
+        <OrbitFieldIcon name="box" />
         <span>整合包名称</span>
         <input bind:value={name} maxlength="64" />
       </label>
-      <label class="field">
+      <label class="field orbit-field">
+        <OrbitFieldIcon name="list" />
         <span>整合包版本</span>
         <input bind:value={version} maxlength="16" />
       </label>
 
       <div class="group">
         <h3>高级选项</h3>
-        <label class="check">
+        <label class="check orbit-field">
+          <OrbitFieldIcon name="folder" />
           <input type="checkbox" bind:checked={packResources} />
           <span>打包资源文件，以避免在导入时下载</span>
         </label>
-        <label class="check">
+        <label class="check orbit-field">
+          <OrbitFieldIcon name="download" />
           <input type="checkbox" bind:checked={modrinthOnly} />
           <span>仅从 Modrinth 下载资源文件</span>
         </label>
-        <label class="check">
+        <label class="check orbit-field">
+          <OrbitFieldIcon name="window" />
           <input type="checkbox" bind:checked={includeLauncher} />
           <span>把启动器一起打进去</span>
         </label>
@@ -528,6 +534,23 @@
     margin-top: auto;
     height: 38px;
     font-size: 13px;
+  }
+
+  :global(.orbit) .side .btn {
+    justify-content: center;
+  }
+
+  /* 底部圆弧比配置行窄，限制按钮本身的宽度，文字和点击范围一起居中。 */
+  :global(.orbit) .side > .btn.wide {
+    align-self: center;
+    width: min(100%, calc(var(--diameter) * .48));
+  }
+
+  :global(.orbit) .side > .dim {
+    align-self: center;
+    max-width: calc(var(--diameter) * .56);
+    text-align: center;
+    overflow-wrap: anywhere;
   }
 
   .btn:disabled {

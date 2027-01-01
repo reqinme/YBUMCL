@@ -57,15 +57,17 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-fn http() -> &'static reqwest::blocking::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        crate::proxy::apply(reqwest::blocking::Client::builder())
-            .timeout(Duration::from_secs(30))
-            .user_agent(crate::user_agent())
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new())
-    })
+use crate::proxy::SendVia;
+
+fn http() -> Result<crate::proxy::Pool, String> {
+    static CACHE: crate::proxy::Cache = crate::proxy::Cache::new();
+    CACHE
+        .get(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .user_agent(crate::user_agent())
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// 用户填的地址可能没有协议、带尾部斜杠，统一成 `https://host/path`。
@@ -91,9 +93,10 @@ pub fn normalize_url(input: &str) -> Result<String, String> {
 /// `X-Authlib-Injector-API-Location` 把头指到真正的接口地址。
 pub fn fetch_server(input: &str) -> Result<Server, String> {
     let root = normalize_url(input)?;
-    let response = http()
+    let pool = http()?;
+    let response = pool
         .get(&root)
-        .send()
+        .private_via(&pool)
         .map_err(|error| format!("连不上这个认证服务器：{error}"))?;
     if !response.status().is_success() {
         return Err(format!("认证服务器返回 HTTP {}。", response.status().as_u16()));
@@ -147,7 +150,8 @@ pub fn fetch_server(input: &str) -> Result<Server, String> {
 }
 
 fn read_metadata(url: &str) -> Option<serde_json::Value> {
-    let response = http().get(url).send().ok()?;
+    let pool = http().ok()?;
+    let response = pool.get(url).private_via(&pool).ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -205,9 +209,10 @@ pub fn ensure_jar(dir: &Path) -> Result<PathBuf, String> {
     if local.as_deref() == Some(version.as_str()) {
         return Ok(path);
     }
-    let bytes = http()
+    let pool = http()?;
+    let bytes = pool
         .get(&url)
-        .send()
+        .private_via(&pool)
         .and_then(|response| response.bytes())
         .map_err(|error| format!("下载 authlib-injector 失败：{error}"))?;
     fs::create_dir_all(dir).map_err(|error| format!("建不了数据目录：{error}"))?;
@@ -222,9 +227,10 @@ pub fn ensure_jar(dir: &Path) -> Result<PathBuf, String> {
 
 /// 官方清单拿不到时退回 GitHub 的 release（国内访问 GitHub API 常常比 yushi.moe 稳）。
 fn latest_release() -> Result<(String, String), String> {
-    let direct = http()
+    let pool = http()?;
+    let direct = pool
         .get(LATEST)
-        .send()
+        .private_via(&pool)
         .and_then(|response| response.json::<serde_json::Value>());
     if let Ok(value) = direct {
         let version = value
@@ -238,9 +244,9 @@ fn latest_release() -> Result<(String, String), String> {
             }
         }
     }
-    let value: serde_json::Value = http()
+    let value: serde_json::Value = pool
         .get("https://api.github.com/repos/yushijinhun/authlib-injector/releases/latest")
-        .send()
+        .private_via(&pool)
         .and_then(|response| response.json())
         .map_err(|error| format!("拿不到 authlib-injector 的版本信息：{error}"))?;
     let version = value
@@ -313,9 +319,10 @@ fn openid_config(server: &Server) -> Result<serde_json::Value, String> {
         .pointer("/meta/feature.openid_configuration_url")
         .and_then(|item| item.as_str())
         .ok_or_else(|| "这个服务器不支持外链登录，用密码登录吧。".to_string())?;
-    http()
+    let pool = http()?;
+    pool
         .get(endpoint)
-        .send()
+        .private_via(&pool)
         .and_then(|response| response.json())
         .map_err(|error| format!("读不到这个服务器的登录配置：{error}"))
 }
@@ -367,7 +374,8 @@ pub fn start_device_login(server: &Server) -> Result<DeviceLogin, String> {
         })
         .or_else(|| builtin_client_id(server))
         .ok_or_else(|| "不知道该用哪个 client id，这个服务器没法外链登录。".to_string())?;
-    let response = http()
+    let pool = http()?;
+    let response = pool
         .post(device_endpoint)
         .form(&[
             ("client_id", client_id.as_str()),
@@ -376,7 +384,7 @@ pub fn start_device_login(server: &Server) -> Result<DeviceLogin, String> {
                 "openid offline_access Yggdrasil.PlayerProfiles.Select Yggdrasil.Server.Join",
             ),
         ])
-        .send()
+        .private_via(&pool)
         .map_err(|error| format!("发不起设备码请求：{error}"))?;
     let status = response.status().as_u16();
     let text = response.text().unwrap_or_default();
@@ -419,14 +427,15 @@ pub fn start_device_login(server: &Server) -> Result<DeviceLogin, String> {
 
 /// 轮询设备码；用户确认后返回角色（含皮肤）。
 pub fn poll_device_login(server: &Server, login: &DeviceLogin) -> Result<DevicePoll, String> {
-    let response = http()
+    let pool = http()?;
+    let response = pool
         .post(&login.token_endpoint)
         .form(&[
             ("client_id", login.client_id.as_str()),
             ("device_code", login.device_code.as_str()),
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ])
-        .send()
+        .private_via(&pool)
         .map_err(|error| format!("轮询登录状态失败：{error}"))?;
     let status = response.status().as_u16();
     let text = response.text().unwrap_or_default();
@@ -499,14 +508,15 @@ pub fn refresh_oauth(server: &Server, refresh_token: &str) -> Result<(String, Op
         })
         .or_else(|| builtin_client_id(server))
         .ok_or_else(|| "不知道该用哪个 client id，重新登录一次吧。".to_string())?;
-    let response = http()
+    let pool = http()?;
+    let response = pool
         .post(endpoint)
         .form(&[
             ("client_id", client_id.as_str()),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
         ])
-        .send()
+        .private_via(&pool)
         .map_err(|error| format!("刷新登录状态失败：{error}"))?;
     let status = response.status().as_u16();
     let value: serde_json::Value = response
@@ -549,9 +559,10 @@ fn verify_id_token(token: &str, login: &DeviceLogin) -> Result<serde_json::Value
     let Some(jwks_uri) = login.jwks_uri.as_deref() else {
         return Ok(claims);
     };
-    let jwks: serde_json::Value = http()
+    let pool = http()?;
+    let jwks: serde_json::Value = pool
         .get(jwks_uri)
-        .send()
+        .private_via(&pool)
         .and_then(|response| response.json())
         .map_err(|error| format!("读不到服务器的公钥：{error}"))?;
     let kid = header.get("kid").and_then(|item| item.as_str());
@@ -670,7 +681,8 @@ struct Look {
 
 fn profile(server: &Server, id: &str) -> Option<Look> {
     let url = format!("{}/sessionserver/session/minecraft/profile/{}", server.url, id);
-    let value: serde_json::Value = http().get(url).send().ok()?.json().ok()?;
+    let pool = http().ok()?;
+    let value: serde_json::Value = pool.get(url).private_via(&pool).ok()?.json().ok()?;
     let uuid = value
         .get("id")
         .and_then(|item| item.as_str())
@@ -751,10 +763,11 @@ pub fn refresh(server: &Server, token: &str) -> Result<String, String> {
 }
 
 fn post(url: &str, body: &serde_json::Value) -> Result<(u16, String), String> {
-    let response = http()
+    let pool = http()?;
+    let response = pool
         .post(url)
         .json(body)
-        .send()
+        .private_via(&pool)
         .map_err(|error| format!("连不上认证服务器：{error}"))?;
     let status = response.status().as_u16();
     let text = response.text().unwrap_or_default();

@@ -1,6 +1,6 @@
 [package]
 name = "ybumcl-desktop"
-version = "0.2.7"
+version = "1.0.0"
 description = "延边大学我的世界启动器 / Yanbian University Minecraft Launcher"
 authors = ["YBUMCL"]
 edition = "2024"
@@ -28,6 +28,9 @@ custom-protocol = ["tauri/custom-protocol"]
 # 只用到 CreateMutexW / FindWindowW / ShowWindow 这几个，别引整个 windows crate。
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Wdk_System_SystemServices",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
   "Win32_Security",
   "Win32_System_Threading",
   "Win32_System_SystemInformation",

@@ -422,7 +422,10 @@ pub async fn list_versions(
         for run in crate::runlog::history(&log_dir, 500) {
             latest.entry(run.version_id).or_insert(run.started);
         }
+        // 分类和星标单独存储。即使实例文件没有变化，也要使用当前目录的最新标签。
+        let mut tags = crate::categories::snapshot(&data_dir, &game_dir.to_string_lossy()).tags;
         for view in &mut views {
+            view.categories = tags.remove(&view.id).unwrap_or_default();
             view.last_started = latest.get(&view.id).cloned();
         }
         // 安装中的底稿 / 外壳也是真实目录，但还不是「版本」，先别显示出来。
@@ -440,7 +443,7 @@ fn versions_cached(game_dir: &Path, data_dir: &Path) -> Result<Vec<VersionView>,
     if let Some(views) = crate::instance_cache::read::<Vec<VersionView>>(data_dir, &key) {
         return Ok(views);
     }
-    let views = collect_views(game_dir, data_dir)?;
+    let views = collect_views(game_dir)?;
     crate::instance_cache::write(data_dir, &key, &views);
     Ok(views)
 }
@@ -451,7 +454,7 @@ pub fn warm_instance_cache(game_dir: &Path, data_dir: &Path) {
     if crate::instance_cache::read::<Vec<VersionView>>(data_dir, &key).is_some() {
         return;
     }
-    if let Ok(views) = collect_views(game_dir, data_dir) {
+    if let Ok(views) = collect_views(game_dir) {
         crate::instance_cache::write(data_dir, &key, &views);
     }
 }
@@ -479,10 +482,9 @@ fn installed_at_of(game_dir: &Path, id: &str) -> Option<u64> {
         .map(|elapsed| elapsed.as_secs())
 }
 
-fn collect_views(game_dir: &Path, data_dir: &Path) -> Result<Vec<VersionView>, String> {
+fn collect_views(game_dir: &Path) -> Result<Vec<VersionView>, String> {
     {
         let game_dir = game_dir.to_path_buf();
-        let data_dir = data_dir.to_path_buf();
         let scanned = match launcher_core::scan_versions(&game_dir) {
             Ok(scanned) => scanned,
             // 首次运行还没建游戏目录，这是「还没装版本」，不是错误。
@@ -491,7 +493,6 @@ fn collect_views(game_dir: &Path, data_dir: &Path) -> Result<Vec<VersionView>, S
         };
         let ids: Vec<String> = scanned.iter().map(|version| version.id.clone()).collect();
         let metas = crate::version_meta::describe_all(&game_dir, &ids);
-        let categories = crate::categories::snapshot(&data_dir, &game_dir.to_string_lossy());
         let mut out = Vec::with_capacity(scanned.len());
         for version in scanned {
             let settings = crate::versions::load_instance(&game_dir, &version.id);
@@ -512,7 +513,6 @@ fn collect_views(game_dir: &Path, data_dir: &Path) -> Result<Vec<VersionView>, S
                     }),
                     None => game_dir.to_string_lossy().into_owned(),
                 };
-            let category_key = version.id.clone();
             let loaders_detail = instance_loader_choices(&game_dir.to_string_lossy(), &version.id);
             let installed_at = installed_at_of(&game_dir, &version.id);
             out.push(VersionView {
@@ -528,11 +528,7 @@ fn collect_views(game_dir: &Path, data_dir: &Path) -> Result<Vec<VersionView>, S
                 channel: meta.channel,
                 loaders: meta.loaders,
                 loaders_detail,
-                categories: categories
-                    .tags
-                    .get(&category_key)
-                    .cloned()
-                    .unwrap_or_default(),
+                categories: Vec::new(),
                 description: settings.description.clone(),
                 icon: settings.icon.clone(),
                 launches: settings.launches,
@@ -1852,15 +1848,17 @@ fn append_error(log_dir: &std::path::Path, message: &str) {
 
 // -------------------------------------------------------------- 日志查看
 
-/// 读文件末尾若干行；超过上限时只保留尾部，避免把整个文件读进内存。
+/// 日志页和错误报告共用解码逻辑，兼容中文 Windows 上的 GBK 日志。
 fn tail_lines(path: &std::path::Path, limit: usize) -> Result<String, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let lines: Vec<&str> = raw.lines().collect();
-    let start = lines.len().saturating_sub(limit);
-    Ok(lines[start..].join(
-        "
-",
-    ))
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(log_tail(&bytes, limit))
+}
+
+fn log_tail(bytes: &[u8], limit: usize) -> String {
+    let text = decode_text(bytes);
+    let mut lines: Vec<_> = text.lines().rev().take(limit).collect();
+    lines.reverse();
+    lines.join("\n")
 }
 
 #[tauri::command]
@@ -3408,7 +3406,7 @@ pub async fn content_search(
     let started = std::time::Instant::now();
     let tag = format!("{source}/{kind} q={query} offset={offset}");
     let page = tauri::async_runtime::spawn_blocking(move || {
-        // 中文关键词：先在本地的「中文名 → 英文名」表里换一手，换不出来就当没结果。
+        // 本地词库无法翻译时仍然按原词搜索，允许上游匹配中文项目名。
         let mut query = query;
         if translate.unwrap_or(false) && launcher_core::zhsearch::has_chinese(&query) {
             let kind = if source == "curseforge" {
@@ -3416,14 +3414,8 @@ pub async fn content_search(
             } else {
                 launcher_core::zhsearch::Source::Modrinth
             };
-            match launcher_core::zhsearch::plan(&query, kind) {
-                Some(plan) => query = plan.keyword,
-                None => {
-                    return Ok(launcher_core::modrinth::SearchPage {
-                        items: Vec::new(),
-                        total: 0,
-                    })
-                }
+            if let Some(plan) = launcher_core::zhsearch::plan(&query, kind) {
+                query = plan.keyword;
             }
         }
         if source == "curseforge" {
@@ -3531,6 +3523,9 @@ pub async fn fetch_icon(paths: State<'_, Paths>, url: String) -> Result<Option<S
 /// 把 Modrinth 的文件下到指定目录。
 #[tauri::command]
 pub async fn modrinth_download(
+    app: AppHandle,
+    task_id: Option<u32>,
+    file_size: Option<u64>,
     url: String,
     dir: String,
     file_name: String,
@@ -3546,6 +3541,34 @@ pub async fn modrinth_download(
         let project = zh.or(title);
         launcher_core::names::content_file_name(project.as_deref(), &file_name, format.unwrap_or(4))
     };
+    if let Some(id) = task_id {
+        let safe: String = name.chars().map(|ch| {
+            if "<>:\"/\\|?*".contains(ch) { '_' } else { ch }
+        }).collect();
+        if safe.trim_matches([' ', '.']).is_empty() {
+            return Err("无效的资源文件名".into());
+        }
+        let target = std::path::Path::new(&dir).join(safe);
+        let token = download_token(id);
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let transfer = launcher_core::download::fetch_pack_archive(
+                &url, &target, file_size.filter(|size| *size > 0), &token,
+                |progress| {
+                    let _ = app.emit("download-progress", serde_json::json!({
+                        "id": id, "received": progress.bytes,
+                        "total": progress.total_bytes, "speed": progress.speed
+                    }));
+                },
+            );
+            if transfer.is_err() && token.is_paused() {
+                return Err("下载已暂停".to_owned());
+            }
+            transfer.map_err(|error| error.to_string())?;
+            Ok(target.to_string_lossy().into_owned())
+        }).await;
+        forget_download(id);
+        return result.map_err(|error| error.to_string())?;
+    }
     tauri::async_runtime::spawn_blocking(move || {
         launcher_core::modrinth::download(&url, std::path::Path::new(&dir), &name)
             .map_err(|error| error.to_string())
@@ -4396,8 +4419,7 @@ pub async fn pack_update_apply(
             &latest_version,
             keep_custom,
             &launcher_core::download::CancellationToken::default(),
-            // 官方优先：镜像对 cdn.modrinth.com 只是 302 回 CDN，竞速反而可能抓住慢的那条。
-            launcher_core::download::DownloadStrategy::OfficialFirst,
+            launcher_core::download::strategy(),
             &|stage: &str, done: u64, total: u64| {
                 let _ = emitter.emit(
                     "pack-update-progress",
@@ -7073,7 +7095,21 @@ pub async fn dependency_projects(
 
 #[cfg(test)]
 mod text_decoding {
-    use super::decode_text;
+    use super::{decode_text, log_tail};
+
+    #[test]
+    fn game_log_tail_decodes_gbk_and_keeps_line_order() {
+        let (bytes, _, _) = encoding_rs::GBK.encode("旧记录\r\n[INFO] 扬声器\r\n游戏启动\r\n");
+        assert_eq!(log_tail(&bytes, 2), "[INFO] 扬声器\n游戏启动");
+    }
+
+    #[test]
+    fn log_tail_handles_unicode_and_empty_input() {
+        assert_eq!(log_tail("中文日志\n🎮".as_bytes(), 3000), "中文日志\n🎮");
+        assert_eq!(log_tail(b"\xff\xfeA\0\n\0B\0", 1), "B");
+        assert_eq!(log_tail(b"", 3000), "");
+        assert_eq!(log_tail(b"one", 0), "");
+    }
 
     #[test]
     fn utf8_stays_utf8() {

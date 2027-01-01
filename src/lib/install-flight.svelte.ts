@@ -3,6 +3,8 @@
 /// 这里只管状态（有哪些球在飞、当前颜色），真正的动画在
 /// [`InstallFlight.svelte`](./components/InstallFlight.svelte) 里跑。
 
+import { motionEnabled } from "./fx";
+
 export type Flight = {
   id: number;
   /// 起点：按钮中心（视口坐标）。
@@ -34,7 +36,7 @@ let nextId = 1;
 
 /// 从按钮起飞一颗球。拿不到按钮或圆环的位置就悄悄跳过，不影响安装本身。
 export function launchInstallFlight(source: DOMRect | null) {
-  if (!source) return;
+  if (!source || !motionEnabled()) return;
   const ring = document.querySelector<HTMLElement>("[data-download-ring]");
   if (!ring) return;
   const rect = ring.getBoundingClientRect();

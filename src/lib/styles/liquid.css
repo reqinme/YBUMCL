@@ -1,0 +1,112 @@
+/* 主题只控制材质。文字、高亮、轮廓和底色仍由所选配色提供。 */
+:root[data-material="liquid"] {
+  --radius-lg: 22px;
+  --radius-md: 16px;
+  --radius-sm: 11px;
+  --liquid-bevel: inset 0 1px 1px #ffffff42, inset 1px 0 1px #ffffff12,
+    inset 0 -1px 1px #0003, inset -1px -1px 1px #ffffff14;
+  --liquid-light: linear-gradient(156deg, #ffffff14, transparent 40%, transparent 80%, #ffffff08);
+  --liquid-rim: inset 0 1px 1px #ffffff80, inset 1px 0 2px #ffffff29,
+    inset 0 -2px 4px #0002, inset -2px -1px 2px #ffffff38;
+  --liquid-float: radial-gradient(ellipse 74% 55% at 16% -14%, #ffffff25, transparent),
+    linear-gradient(143deg, #ffffff0a, transparent 60%, color-mix(in srgb, var(--accent) 6%, transparent));
+}
+:root[data-material="liquid"] .app:not(.orbit,.classicHome) {
+  --wall-a: rgb(6 12 22 / .53);
+}
+:root[data-material="liquid"] .nav :is(.brand, .account) { text-shadow: 0 1px 4px #0008; }
+:root[data-material="liquid"] .app:not(.orbit) .main.full > .launch {
+  margin: 0 var(--gutter) var(--gutter);
+  height: auto;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+:root[data-material="liquid"] .app:not(.orbit) .launch :is(.bar, .log) {
+  padding-inline: 24px;
+}
+
+/* 轻量档和无 WebGL 时保留固定高光和清晰的轮廓。 */
+:root[data-material="liquid"] .app:not(.liquid):not(.orbit) :is(.main > .card, .dock, .nav .links, .main > .launch),
+:root[data-material="liquid"] .app.orbit:not(.liquid) .frame {
+  background-image: var(--liquid-float);
+  background-color: color-mix(in srgb, var(--panel-solid) 72%, transparent);
+  box-shadow: var(--liquid-rim), 0 10px 28px #0003;
+}
+:root[data-material="liquid"] .app.orbit:not(.liquid) .frame {
+  background: var(--liquid-float), radial-gradient(ellipse at top, var(--tile), var(--disk) 76%);
+}
+:root[data-material="liquid"][data-fx="static"] .app:not(.orbit) .main > .card {
+  background-color: color-mix(in srgb, var(--panel-solid) 88%, transparent);
+}
+:root[data-material="liquid"] .app:not(.liquid) .core .glaze { display:block; }
+:root[data-material="liquid"] .app:not(.liquid) .rails button::before {
+  content:""; position:absolute; inset:0; pointer-events:none;
+  background:linear-gradient(155deg, #ffffff36, transparent 50%, #ffffff0c);
+}
+
+/* 内页复用外层折射。列表和控件只绘制边缘，不在每一行叠加模糊。 */
+:root[data-material="liquid"] .app:not(.orbit) .page :is(.panel, aside.rail, article.card, .group-card) {
+  background-image: var(--liquid-light);
+  border-color: color-mix(in srgb, var(--text) 13%, transparent);
+  box-shadow: inset 0 1px #ffffff18, inset 0 -1px #0001, 0 6px 16px #0000000a;
+}
+:root[data-material="liquid"] .settingsPage .page aside.rail {
+  border-radius: var(--radius-md);
+  padding: 6px;
+  height: fit-content;
+  max-height: 100%;
+  border: 1px solid var(--border);
+}
+:root[data-material="liquid"] :is(.btn, .dropdown > .trigger, .nav .pill, .switch.on, .seg .thumb) {
+  box-shadow: var(--liquid-bevel);
+}
+:root[data-material="liquid"] :is(.btn, .dropdown > .trigger, .nav .pill):not(:disabled) {
+  background-image: var(--liquid-light);
+}
+:root[data-material="liquid"] .app .btn.primary:enabled {
+  background-image: linear-gradient(172deg, #fff4, transparent 55%, #0001);
+  box-shadow: var(--liquid-rim), 0 3px 9px color-mix(in srgb, var(--accent) 13%, transparent);
+}
+
+/* 弹层在正文上方有独立的底色，宽弹窗仅用轻量模糊。 */
+:root[data-material="liquid"] :is([role="dialog"], [role="alertdialog"], .fav-dialog, .dep-modal,
+  .folder-menu, .tag-menu, .menu, .toast, .dock-info .rail) {
+  background: var(--liquid-float), var(--panel-solid);
+  border-color: color-mix(in srgb, var(--text) 21%, transparent);
+  box-shadow: var(--liquid-rim), 0 18px 50px #0005, 0 4px 10px #0002;
+}
+:root[data-material="liquid"]:not([data-fx="static"]) :is(.glass-dialog:not(.wide), [role="alertdialog"],
+  .fav-dialog, .dep-modal, .folder-menu, .tag-menu, .menu, .toast, .dock-info .rail) {
+  background: var(--liquid-float), color-mix(in srgb, var(--panel-solid) 83%, transparent);
+  backdrop-filter: var(--glass-14-plus);
+}
+:root[data-material="liquid"] .toast { color: var(--text); }
+:root[data-material="liquid"] [role="alertdialog"] { color: var(--text); }
+:root[data-material="liquid"]:not([data-fx="static"]) [role="dialog"]:is(.wide,.dep-sheet,.textview) {
+  background: var(--liquid-float), color-mix(in srgb, var(--panel-solid) 92%, transparent);
+  backdrop-filter: var(--glass-3);
+}
+/* 环形首页的选择器覆盖圆心，透出下方始终存在的折射层。 */
+:root[data-material="liquid"] .orbit-home .picker {
+  background: var(--liquid-float), color-mix(in srgb, var(--disk) 55%, transparent);
+  box-shadow: var(--liquid-rim), 0 8px 30px #0003;
+}
+/* 入场仅改变大小，首帧就有完整的底色、高光和磨砂。 */
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-material="liquid"]:not([data-fx="static"]) :is([role="dialog"],[role="alertdialog"],
+    .folder-menu,.tag-menu,.menu,.dock-info .rail,.orbit-home .picker) {
+    animation: liquid-open var(--ui-enter) ease-out;
+  }
+}
+@keyframes liquid-open {
+  0% { scale: .972; }
+  62% { scale: 1.006; }
+  100% { scale: 1; }
+}
+:root[data-material="liquid"] :is(.glass-dialog, .fav-dialog, .dep-modal, [role="alertdialog"]) {
+  box-shadow: var(--liquid-rim), inset 2px 4px 9px #fff2, inset -2px -3px 7px #ffffff12,
+    0 18px 50px #0005, 0 4px 10px #0002;
+}
+:root[data-material="liquid"] .app:not(.orbit) :is(.glass-dialog, .fav-dialog, .dep-modal, [role="alertdialog"]) {
+  border-radius: var(--radius-lg);
+}

@@ -1,3 +1,4 @@
+import { setCurrentVersion } from "./current-version.svelte";
 import { goto } from "$app/navigation";
 import { api, onJavaRetry, type VersionView } from "$lib/api";
 import { askJava, showError, type JavaChoice } from "$lib/dialogs.svelte";
@@ -34,6 +35,11 @@ export async function startVersion(
   version: VersionView,
   options?: { quickPlay?: string | null },
 ): Promise<void> {
+  if (!version.supported) {
+    showError("无法启动", version.reason || "这个版本缺少必要文件。");
+    return;
+  }
+  const dir = await api.defaultGameDir();
   const quickPlay = options?.quickPlay ?? null;
   // 没有选中账户就不让启动：启动参数里的 username/accessToken 都来自当前账户。
   const accounts = await api.listAccounts();
@@ -43,6 +49,7 @@ export async function startVersion(
       "还没有选中账户，游戏不能启动。",
       "去「账户」页点一下要用的账户，再回来启动。",
       "game",
+      version,
     );
     return;
   }
@@ -70,9 +77,11 @@ export async function startVersion(
       "游戏没有起来，看日志里的最后几行。",
       String(error),
       "game",
+      version,
     );
     return;
   }
+  setCurrentVersion(dir, version.id);
   autoRetry = { versionId: version.id, attempts: 0 };
   await goto(`/launch?version=${encodeURIComponent(version.id)}`);
 }

@@ -28,9 +28,9 @@
       checking = false;
     }
   }
-  let view = $state<"about" | "docs" | "thanks" | "legal">("about");
+  type CategoryId = "about" | "docs" | "thanks" | "legal";
 
-  const CATEGORIES: { id: typeof view; title: string }[] = [
+  const CATEGORIES: { id: CategoryId; title: string }[] = [
     { id: "about", title: "关于" },
     { id: "docs", title: "文档与帮助" },
     { id: "thanks", title: "鸣谢" },
@@ -38,6 +38,9 @@
   ];
 
 
+  import { menu, initialSection, orbit } from "$lib/orbit.svelte";
+  let view = $state<CategoryId>(initialSection("about", CATEGORIES, "about"));
+  $effect(() => menu(CATEGORIES,view,id => view=id,"about"));
   /// 相关网站：按类别分组，组内按名称排序。
   type Site = { name: string; url: string; desc: string; group: string };
   const SITES: Site[] = [
@@ -228,13 +231,13 @@
   </div>
 
   <div class="layout">
-    <aside class="rail">
+    {#if !orbit.enabled}<aside class="rail">
       {#each CATEGORIES as item (item.id)}
         <button class="rail-item" class:active={view === item.id} onclick={() => (view = item.id)}>
           {item.title}
         </button>
       {/each}
-    </aside>
+    </aside>{/if}
 
     <div class="cards">
       {#if view === "about"}
@@ -377,6 +380,10 @@
 </div>
 
 <style>
+  :global(.orbit) .shell .hero { flex-wrap:wrap; }
+  :global(.orbit) .shell .rows .row { padding-block:var(--orbit-pad); font-size:var(--orbit-body); }
+  :global(.orbit) .shell .panel { padding:10px 4px; overflow-wrap:anywhere; }
+
   .shell {
     display: flex;
     flex-direction: column;

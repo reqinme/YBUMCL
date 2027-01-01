@@ -1,4 +1,8 @@
 <script lang="ts">
+  import OrbitFieldIcon from "$lib/components/OrbitFieldIcon.svelte";
+  import ModWorkbench from "$lib/components/ModWorkbench.svelte";
+  import ResourceDetail from "$lib/components/ResourceDetail.svelte";
+  import { newestFirst, planMods, type Catalog } from "$lib/mod-plan";
   import type { RefDetail } from "$lib/api";
   import { trackPack, untrackPack } from "$lib/pack-live";
   import { onMount, onDestroy, tick } from "svelte";
@@ -35,7 +39,7 @@
   import { SIDES, TAGS, type SideFilter, type TagOption } from "$lib/content-tags";
   import ProjectIcon from "$lib/components/ProjectIcon.svelte";
   import { badgeOf, foolAnchor, foolOf } from "$lib/version-types";
-  import { currentVersion } from "$lib/current-version.svelte";
+  import { currentId } from "$lib/current-version.svelte";
   import { downloadsState, saveDownloadsState, type CatFilters, type DownloadsState } from "$lib/downloads-state.svelte";
   import {
     buildFilters,
@@ -104,6 +108,7 @@
   let filter = $state<"release" | "snapshot" | "fools" | "all">("release");
   let query = $state("");
   let selected = $state<RemoteVersion | null>(null);
+  let installing = $state(false);
   let gameDir = $state("");
 
   // PCL2 的做法：勾选的加载器一起装进同一个实例，名字由原版号 + 加载器拼出来。
@@ -174,6 +179,8 @@
   let instName = $state("");
   let nameTouched = $state(false);
   let nameTaken = $state(false);
+  let checkingName = $state(false);
+  let nameError = $state("");
   let javaPath = $state("");
   let javas = $state<JavaInstallation[]>([]);
   // 安装器用的 Java 不让人手选：由后端按「原版基线 + 加载器收窄」算出区间再挑。
@@ -279,19 +286,26 @@
   });
 
   $effect(() => {
-    const name = instName.trim();
-    if (!name || !gameDir) {
-      nameTaken = false;
-      return;
-    }
+    const name = instName.trim() || defaultName;
+    const dir = gameDir;
+    nameTaken = false;
+    nameError = "";
+    const shouldCheck = !!(name && dir && selected && !pausedNames[name]);
+    checkingName = shouldCheck;
+    if (!shouldCheck) return;
+    // 取消计时器无法撤回已经发出的请求，目录或名称变化后丢弃旧结果。
+    let active = true;
     const timer = setTimeout(async () => {
       try {
-        nameTaken = await api.instanceNameTaken(gameDir, name);
-      } catch {
-        nameTaken = false;
+        const taken = await api.instanceNameTaken(dir, name);
+        if (active) nameTaken = taken;
+      } catch (error) {
+        if (active) nameError = String(error);
+      } finally {
+        if (active) checkingName = false;
       }
     }, 250);
-    return () => clearTimeout(timer);
+    return () => { active = false; clearTimeout(timer); };
   });
 
   function formatBytes(bytes: number): string {
@@ -305,7 +319,7 @@
     loading = true;
     try {
       settings = await api.loadSettings().catch(() => null);
-      setBallColor(settings?.installBallColor);
+      if (!orbit.enabled) setBallColor(settings?.installBallColor);
           const [cached, dir] = await Promise.all([
         cachedManifest(strategy, force),
         api.defaultGameDir()
@@ -614,6 +628,16 @@
     void refreshJavaPlan();
   }
 
+  function chooseGame(version: RemoteVersion) {
+    selected = version;
+    installing = orbit.enabled;
+    clearLoaders();
+    entries = {};
+    typeFilter = {};
+    active = null;
+    void probeLoaders();
+  }
+
   function clearLoaders() {
     picked = {};
     active = null;
@@ -654,7 +678,7 @@
   let pausedNames = $state<Record<string, number>>({});
 
   async function install() {
-    if (!selected) return;
+    if (!selected || checkingName || nameError) return;
     // 名字就是落盘目录名：改了就另建一份，没改就就地装这个版本。
     const name = instName.trim() || defaultName;
     if (!name) throw new Error("请填实例名");
@@ -865,9 +889,37 @@
     minecraft: ""
   };
   let cat = $state<Category>("all");
+  import { orbit, menu } from "$lib/orbit.svelte";
+  $effect(() => menu(CATEGORIES,cat,switchCategory));
   /// 分类胶囊下面那块会左右滑动的底片：按当前按钮的位置和宽度算。
-  let catButtons: HTMLButtonElement[] = [];
-  let catThumb = $state({ left: 0, width: 0, ready: false });
+  let advanced = $state(false);
+  let managing = $state(false);
+  let detailView = $state<"summary"|"files"|"intro">("summary");
+  let detailEl = $state<HTMLElement>();
+  let fileError = $state("");
+  $effect(() => {
+    void detailView;
+    void mrProject?.id;
+    void managing;
+    if (detailEl) detailEl.scrollTop = 0;
+  });
+  let leftWidth = $state(32);
+  let rightWidth = $state(32);
+
+  function adjustWidth(left: boolean, width: number) {
+    const other = left ? rightWidth : leftWidth;
+    const bounded = Math.max(27, Math.min(72 - other, width));
+    if (left) leftWidth = bounded;
+    else rightWidth = bounded;
+  }
+
+  function dragColumn(event: PointerEvent & { currentTarget: HTMLButtonElement }, left: boolean) {
+    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+    const bounds = event.currentTarget.parentElement!.getBoundingClientRect();
+    const width = left ? event.clientX - bounds.left : bounds.right - event.clientX;
+    adjustWidth(left, width * 100 / bounds.width);
+  }
+
 
   /// 安装包的类别：这些是「一个文件就能拿走」的东西。
   const PACKAGE_KINDS: { id: string; label: string }[] = [
@@ -1099,6 +1151,8 @@
   let mrTotals = $state<Record<"modrinth" | "curseforge", number>>({ modrinth: 0, curseforge: 0 });
   let mrProjects = $state<MrProject[]>([]);
   let mrProject = $state<MrProject | null>(null);
+  const threeColumns = $derived(!orbit.enabled && cat === "mods" && managing && !!mrProject);
+  const simpleDetail = $derived(!!mrProject && !managing && !!MR_TYPES[cat]);
   let mrVersions = $state<MrVersion[]>([]);
   /// 项目简介的中文翻译（MCIM 翻译库），没有就不显示。
   let mrTranslation = $state<string | null>(null);
@@ -1151,7 +1205,7 @@
   /// 实例名可能是「1.12.2-Cleanroom_0.7.14-alpha」这种合成 id，
   /// 过滤内容时要用它前面的纯游戏版本号（PCL 也是拿实例的基础版本去筛）。
   const selectedGame = $derived(
-    selected ? (selected.id.match(/^\d+(?:\.\d+){1,2}/)?.[0] ?? selected.id) : null
+    cat !== "minecraft" ? null : selected ? (selected.id.match(/^\d+(?:\.\d+){1,2}/)?.[0] ?? selected.id) : null
   );
 
   /// 右侧版本列表的当前页（每页条数跟左栏同一个设置）。
@@ -1263,33 +1317,47 @@
   function instanceAccepts(instance: VersionView, version: FileVersion): boolean {
     const game = instance.gameVersion ?? "";
     if (!version.gameVersions.includes(game)) return false;
-    if (version.loaders.length === 0) return true;
+    if (cat !== "mods" || version.loaders.length === 0) return true;
     const wanted = version.loaders.map((name) => name.toLowerCase());
     const have = (instance.loaders ?? []).map((name) => name.toLowerCase());
     return wanted.some((name) => have.includes(name));
   }
 
-  /// 落点：当前实例适配就用它；否则挑一个版本与加载器都一致的（最近启动优先）；
-  /// 一个都没有就落到 `downloads`，不硬塞进不相干的实例。
+  /// 仅默认写入兼容的目标实例，避免自动切换到另一个实例。
   function instanceFor(version: FileVersion): VersionView | null {
-    const candidates = instances.filter((item) => instanceAccepts(item, version));
-    if (candidates.length === 0) return null;
-    const current = candidates.find((item) => item.id === selected?.id);
-    if (current) return current;
-    const sorted = [...candidates].sort(
-      (a, b) =>
-        (b.lastStarted ?? "").localeCompare(a.lastStarted ?? "") ||
-        (b.installedAt ?? 0) - (a.installedAt ?? 0)
-    );
-    return sorted[0] ?? null;
+    return targetInstance && instanceAccepts(targetInstance, version) ? targetInstance : null;
+  }
+
+  const downloadTarget = $derived.by(() => {
+    const saved = dirPicks[dirFolderKey()]?.[cat];
+    if (saved === "@downloads") return "";
+    return chosenInstance(cat) || holdable(cat).find(item => item.id === currentId(gameDir))?.id || "";
+  });
+  const targetInstance = $derived(instances.find(item => item.id === downloadTarget));
+  const targetLoader = $derived(targetInstance?.loaders.find(name =>
+    MR_LOADERS.includes(name.toLowerCase()))?.toLowerCase());
+
+  function matchTarget() {
+    mrGame = targetInstance?.gameVersion ?? "";
+    if (cat === "mods") mrLoader = targetLoader ?? "";
+    void mrSearch();
+  }
+
+  function resetFilters() {
+    mrQuery = mrGame = mrLoader = "";
+    mrSource = "all";
+    mrSort = "relevance";
+    mrEnv = "all";
+    mrTag = { name: "全部" };
+    void mrSearch();
   }
 
   function targetFor(version: FileVersion): string {
     if (!gameDir) return "";
-    const hit = instanceFor(version);
+    const hit = cat === "packs" ? null : instanceFor(version);
     if (!hit) return `${gameDir}\\downloads`;
     const sub = CONTENT_SUB[cat] ?? "";
-    return `${gameDir}\\versions\\${hit.id}\\${sub}`;
+    return `${hit.gameDirectory || gameDir + "\\versions\\" + hit.id}\\${sub}`;
   }
 
   function targetDir(kind: Category, pick = chosenInstance(kind)): string {
@@ -1302,7 +1370,7 @@
 
   /// 世界解压进哪：选了实例就进它的 saves，没选（或实例没隔离）就进游戏根 saves。
   function worldSaveDir(): string {
-    const pick = chosenInstance("worlds");
+    const pick = downloadTarget;
     const instance = pick ? instances.find((item) => item.id === pick) : undefined;
     const root = instance && instance.isolated ? gameDir + "\\" + "versions" + "\\" + instance.id : gameDir;
     return gameDir ? root + "\\" + "saves" : "";
@@ -1312,10 +1380,31 @@
   const dirOptions = $derived.by(() => {
     const kind = cat as Category;
     return [
-      { value: "", label: "默认" },
+      { value: "", label: "下载文件夹" },
       ...holdable(kind).map((instance) => ({ value: instance.id, label: instance.id }))
     ];
   });
+
+  const autoPack = $derived(cat === "packs" && (settings?.modpackInstall ?? true));
+  const autoWorld = $derived(cat === "worlds" && (settings?.worldExtract ?? true));
+  const detailTargets = $derived(cat === "packs" ? [] : cat === "worlds"
+    ? autoWorld ? [{value:"",label:"共享存档"},...dirOptions.slice(1)] : []
+    : dirOptions);
+  function changeTarget(value:string) {
+    setDirPick(cat, value || "@downloads");
+    depInstalled = [];
+    depPrompt = null;
+  }
+  function acceptsFile(file:MrVersion) {
+    return cat === "packs" || cat === "worlds" || !targetInstance || instanceAccepts(targetInstance,file);
+  }
+  function detailBack() {
+    if (depPrompt) depPrompt = null;
+    else if (depBack()) return;
+    else if (managing) managing = false;
+    else if (detailView !== "summary") detailView = "summary";
+    else closeProject();
+  }
 
   /// 换落点时先建目录：目录不存在的话 Windows 会忽略对话框的起始位置。
   async function prepareDir(path: string): Promise<string> {
@@ -1515,6 +1604,9 @@
   /// 一次查询的累积表：两站各自推进自己的偏移量，翻页只补缺的那一条。
   /// 好处是翻回上一页不用重新请求，两站混排的顺序也不会在页与页之间乱跳。
   interface ListState {
+    created: number;
+    sort: string;
+    query: string;
     key: string;
     items: MrProject[];
     cfOffset: number;
@@ -1524,20 +1616,23 @@
     cfEnded: boolean;
     mrEnded: boolean;
     cfError: boolean;
+    cfReason?: string;
     mrError: boolean;
     /// 滑动窗口丢掉的前缀条数（全局下标）。
     dropped: number;
   }
-  let listState = $state<ListState | null>(null);
+  let listState = $state.raw<ListState | null>(null);
+  let listRevision = $state(0);
   /// 「更早的结果已释放」这类一次性提示。
   let listHint = $state("");
   /// 单源失败时的黄字。
   const listSourceWarning = $derived.by(() => {
+    void listRevision;
     const state = listState;
     if (!state) return "";
-    if (state.cfError && !state.mrError) return "CurseForge 没回话，只显示了 Modrinth 的内容，结果可能不全。";
-    if (state.mrError && !state.cfError) return "Modrinth 没回话，只显示了 CurseForge 的内容，结果可能不全。";
-    if (state.cfError && state.mrError) return "两站都没回话，稍后再试。";
+    if (!mrSources.length) return "所选来源不支持当前筛选条件，请更换来源或清空筛选。";
+    const failed = [state.cfError && ("CurseForge" + (state.cfReason ?? "")), state.mrError && "Modrinth"].filter(Boolean);
+    if (failed.length) return failed.join("、") + " 请求失败，结果可能不完整。";
     return "";
   });
   /// 累积表最多留这么多个查询（切分类来回翻时命中缓存）。
@@ -1549,23 +1644,23 @@
   const LIST_WINDOW_KEEP = 1000;
 
   /// 页数按两站总数相加算（CF 先截 10000，因为它的搜索最多只能翻到那儿）。
-  const listTotal = $derived(
-    listState ? listState.cfTotal + listState.mrTotal : cat === "packs" && mrSource === "ftb" ? mrTotal : 0
-  );
-  const mrPageCount = $derived(Math.max(1, Math.ceil(listTotal / Math.max(1, mrPageSize))));
+  const mrPageCount = $derived(Math.max(1, Math.ceil(mrTotal / Math.max(1, mrPageSize))));
   /// 两站都到头了才禁「下一页」。
-  const listEnded = $derived(
-    cat === "packs" && mrSource === "ftb"
-      ? mrPage >= mrPageCount
-      : !!listState && listState.cfEnded && listState.mrEnded
-  );
+  const listEnded = $derived.by(() => {
+    void listRevision;
+    if (cat === "packs" && mrSource === "ftb") return mrPage >= mrPageCount;
+    return !!listState && listState.cfEnded && listState.mrEnded &&
+      listState.dropped + listState.items.length <= mrPage * mrPageSize;
+  });
 
   /// 一次查询的键：筛选条件一变就是另一张表。
   function listQueryKey(): string {
-    const gameVersion = mrGame.trim() || selectedGame;
+    const gameVersion = mrGame.trim() || null;
     const loader = activeLoader();
     return [
       MR_TYPES[cat] ?? "",
+      mrPageSize,
+      cat,
       mrQuery.trim(),
       mrSource,
       gameVersion ?? "",
@@ -1579,21 +1674,24 @@
 
   function stateFor(key: string): ListState {
     const cached = listCache.get(key);
-    if (cached) {
+    if (cached && Date.now() - cached.created < SEARCH_CACHE_MS) {
       // 命中即刷新它的位置（Map 的插入顺序当 LRU 用）。
       listCache.delete(key);
       listCache.set(key, cached);
       return cached;
     }
     const fresh: ListState = {
+      created: Date.now(),
+      query: mrQuery.trim().toLowerCase(),
+      sort: mrSort,
       key,
       items: [],
       cfOffset: 0,
       mrOffset: 0,
       cfTotal: 0,
       mrTotal: 0,
-      cfEnded: false,
-      mrEnded: false,
+      cfEnded: !mrSources.includes("curseforge"),
+      mrEnded: !mrSources.includes("modrinth"),
       cfError: false,
       mrError: false,
       dropped: 0
@@ -1639,56 +1737,70 @@
     }
     // 两家合表时的顺序：按下载量排就老老实实比下载量；其它排序保持各自服务器的顺序，
     // 不能再拿「下载量 × 来源权重」重排，否则看起来根本没按所选方式排。
-    const byDownloads = mrSort === "downloads";
+    const byDownloads = state.sort === "downloads";
+    const query = state.query;
+    function relevance(project: MrProject) {
+      if (!query || state.sort !== "relevance") return 0;
+      const names = [project.title, project.chineseTitle, project.slug].map(name => name?.toLowerCase());
+      if (names.includes(query)) return 2;
+      return names.some(name => name?.startsWith(query)) ? 1 : 0;
+    }
     state.items = [...picked.entries()]
       .map(([key, item]) => ({ item, order: order.get(key) ?? 0 }))
       .sort((a, b) =>
-        byDownloads ? b.item.downloads - a.item.downloads || a.order - b.order : a.order - b.order
+        (byDownloads ? b.item.downloads - a.item.downloads : relevance(b.item) - relevance(a.item)) || a.order - b.order
       )
       .map((entry) => entry.item);
   }
 
   /// 拉一批：两站各推进一页，谁先回都行，结果一起并表。
-  async function fetchBatch(state: ListState, token: number) {
+  async function fetchBatch(state: ListState, token: number, requested = mrSources) {
     const type = MR_TYPES[cat];
     if (!type) return;
-    const gameVersion = mrGame.trim() || selectedGame;
+    const gameVersion = mrGame.trim() || null;
+    const pageLimit = mrPageSize;
     const loader = activeLoader();
-    const sources = mrSources.filter((source) => (source === "curseforge" ? !state.cfEnded : !state.mrEnded));
+    const sources = requested.filter((source) => (source === "curseforge" ? !state.cfEnded : !state.mrEnded));
     if (sources.length === 0) return;
     // 两家各发各的：谁先回来先把谁并进表里，别等慢的那家。
     await Promise.all(
       sources.map(async (source) => {
         const offset = source === "curseforge" ? state.cfOffset : state.mrOffset;
-        const key = [source, type, mrQuery, gameVersion ?? "", loader ?? "", mrSort, mrTagValue(source) ?? "", mrEnv, offset].join("|");
+        const key = [source, type, mrQuery.trim(), gameVersion ?? "", loader ?? "", mrSort, mrTagValue(source) ?? "", mrEnv, offset, pageLimit].join("|");
         const hit = searchCache.get(key);
         if (hit && Date.now() - hit.at < SEARCH_CACHE_MS) {
           // 走缓存也得并进表里：以前这里直接 return，页面上就什么都不显示。
-          if (token === mrToken) applyBatch(state, source, { items: hit.items, total: hit.total });
+          if (token === mrToken) applyBatch(state, source, hit, pageLimit);
           return;
         }
         try {
-          const page = await api.contentSearch({
+          const args = {
             source,
             kind: type,
-            query: mrQuery,
+            query: mrQuery.trim(),
             gameVersion,
             loader,
             sort: mrSort,
             category: mrTagValue(source),
             env: mrEnv,
             offset,
-            limit: mrPageSize,
+            limit: pageLimit,
             // 资源站只认英文，中文关键词得先在本地的「中文名 → 英文名」表里换一手
             translate: cat === "mods" || cat === "datapacks"
-          });
+          };
+          const fetchPage = () => api.contentSearch(args);
+          const page = source === "curseforge"
+            ? await retryGateway(fetchPage, () => token === mrToken)
+            : await fetchPage();
+          if (searchCache.size >= 96) searchCache.delete(searchCache.keys().next().value!);
           searchCache.set(key, { at: Date.now(), items: page.items, total: page.total });
-          if (token === mrToken) applyBatch(state, source, page);
+          if (token === mrToken) applyBatch(state, source, page, pageLimit);
           return;
-        } catch {
+        } catch (error) {
           if (token !== mrToken) return;
           if (source === "curseforge") {
             state.cfError = true;
+            state.cfReason = cfReason(error);
             state.cfEnded = true;
           } else {
             state.mrError = true;
@@ -1700,21 +1812,21 @@
   }
 
   /// 一家回来了就并一家：先回来的先上屏，慢的那家到了再追加。
-  function applyBatch(state: ListState, source: string, page: { items: MrProject[]; total: number }) {
+  function applyBatch(state: ListState, source: string, page: { items: MrProject[]; total: number }, limit: number) {
     const fromCf = source === "curseforge";
     const total = fromCf ? Math.min(page.total, 10000) : page.total;
     const count = page.items.length;
     if (fromCf) {
       state.cfTotal = total;
       state.cfOffset += count;
-      if (count < mrPageSize || state.cfOffset >= total) state.cfEnded = true;
+      if (count < limit || state.cfOffset >= total) state.cfEnded = true;
     } else {
       state.mrTotal = total;
       state.mrOffset += count;
-      if (count < mrPageSize || state.mrOffset >= total) state.mrEnded = true;
+      if (count < limit || state.mrOffset >= total) state.mrEnded = true;
     }
     mergeList(state, page.items);
-    if (listState === state && mrLoaded) renderList(state);
+    if (listState === state) renderList(state);
   }
 
   /// 滑动窗口：只裁到当前页之前，保证正在看的这页不会被裁掉。
@@ -1734,7 +1846,11 @@
     const begin = (mrPage - 1) * size - state.dropped;
     mrProjects = begin >= 0 ? state.items.slice(begin, begin + size) : [];
     mrTotals = { modrinth: state.mrTotal, curseforge: state.cfTotal };
-    mrTotal = state.cfTotal + state.mrTotal;
+    mrTotal = state.cfEnded && state.mrEnded
+      ? state.dropped + state.items.length
+      : Math.max(state.cfTotal + state.mrTotal, state.dropped + state.items.length + 1);
+    listRevision++;
+
   }
 
   /// 保证第 page 页已经有数据（没有就补），然后渲染。
@@ -1743,6 +1859,8 @@
     if (!type) return;
     const token = ++mrToken;
     const state = stateFor(listQueryKey());
+    if (state.cfError && !state.items.length) state.cfEnded = state.cfError = false;
+    if (state.mrError && !state.items.length) state.mrEnded = state.mrError = false;
     listState = state;
     mrPage = page;
     mrBusy = true;
@@ -1756,12 +1874,14 @@
       state.dropped = 0;
       state.cfOffset = 0;
       state.mrOffset = 0;
-      state.cfEnded = false;
-      state.mrEnded = false;
+      state.cfEnded = !mrSources.includes("curseforge");
+      state.mrEnded = !mrSources.includes("modrinth");
       state.cfError = false;
       state.mrError = false;
       listHint = "更早的结果已经释放，正在重新加载…";
     }
+    if (state.items.length) renderList(state);
+    else mrTotal = 0;
     let guard = 0;
     while (state.dropped + state.items.length < begin + size && !(state.cfEnded && state.mrEnded) && guard < 25) {
       await fetchBatch(state, token);
@@ -1775,7 +1895,7 @@
     mrLoaded = true;
     if (listEl) listEl.scrollTop = 0;
     persistState();
-    if (page === 1 && state.dropped === 0) void prefetchNext(state, token);
+    if (page === 1 && !state.mrError && !state.cfError && state.dropped === 0) void prefetchNext(state, token);
   }
 
   /// 第 1 页渲染完之后顺手把第 2 页也拉了，点「下一页」就是瞬时的。
@@ -1798,10 +1918,26 @@
     void mrSearch();
   }
 
+  async function retrySources() {
+    const state = listState;
+    if (!state || mrBusy) return;
+    if (state.key !== listQueryKey()) return mrSearch();
+    const token = ++mrToken;
+    mrBusy = true;
+    const failed = mrSources.filter(source => source === "curseforge" ? state.cfError : state.mrError);
+    if (state.cfError) state.cfError = state.cfEnded = false;
+    if (state.mrError) state.mrError = state.mrEnded = false;
+    await fetchBatch(state, token, failed);
+    if (token !== mrToken) return;
+    renderList(state);
+    mrBusy = false;
+  }
+
   /// 点「搜索」或者换筛选：清掉这一轮的选择，从第 1 页重新开始。
   async function mrSearch() {
     const type = MR_TYPES[cat];
     if (!type) return;
+    mrOpenSeq++;
     saveFiltersFor(cat);
     mrPage = 1;
     mrProjects = [];
@@ -1850,7 +1986,8 @@
   async function mrGo(page: number) {
     const next = Math.min(Math.max(1, page), mrPageCount);
     if (next === mrPage) return;
-    await ensurePage(next);
+    mrPage = next;
+    await mrLoad();
   }
 
   /// 详情页的三轴筛选与折叠状态（照 PCL 的 PageDownloadCompDetail）。
@@ -2102,7 +2239,12 @@
 
   /// 返回键在前置详情里先退一级（前置 → 原模组详情），退完才离开下载页。
   $effect(() => {
-    registerDetailBack(() => depBack());
+    registerDetailBack(() => {
+      if (cat==="minecraft" && installing) { installing=false; return true; }
+      if (!mrProject) return false;
+      detailBack();
+      return true;
+    });
     return () => registerDetailBack(null);
   });
 
@@ -2121,7 +2263,7 @@
   const fileFilterOptions = $derived(buildFilters(fileVersions, fileFlags));
   /// 当前实例对应的加载器（`1.20.1-Forge_47.4.9` → forge）。
   const instanceLoader = $derived.by(() => {
-    const id = (selected?.id ?? "").toLowerCase();
+    const id = targetLoader ?? "";
     for (const name of ["neoforge", "forge", "quilt", "fabric", "liteloader"]) {
       if (id.includes(name)) return name;
     }
@@ -2170,8 +2312,6 @@
     return `https://modrinth.com/${type}/${project.slug}`;
   }
 
-  /// 详情页的版本列表按「项目 + 游戏版本 + 加载器」缓存：没选实例时
-  /// Modrinth 要回 2.6 MB 全量版本（十几秒），来回切项目不该每次都等。
   /// 搜索结果缓存：键是「来源|分类|关键词|版本|加载器|排序|标签|支持端|偏移量」。
   interface SearchCacheEntry {
     at: number;
@@ -2184,11 +2324,29 @@
 
   const mrVersionCache = new Map<string, MrVersion[]>();
 
+  function cfReason(error:unknown) {
+    const message = String(error);
+    const status = message.match(/\b(4\d\d|5\d\d)\b/)?.[1];
+    const host = message.includes("mod.mcimirror.top") ? "镜像" : "";
+    return status ? host + "（HTTP " + status + "）" : /timeout|timed out|超时/i.test(message) ? "（超时）" : "";
+  }
+
+  // 仅重试短暂网关错误，不重复发起安装、写文件或认证失败的请求。
+  async function retryGateway<T>(get:()=>Promise<T>, current:()=>boolean):Promise<T> {
+    try { return await get(); }
+    catch (error) {
+      if (!/\b50[234]\b/.test(String(error)) || !current()) throw error;
+      await new Promise(resolve => setTimeout(resolve,650));
+      if (!current()) throw error;
+      return get();
+    }
+  }
+
   /// 前置：项目信息、已装 modid、当前选中的版本、待补前置弹窗。
   let depMeta = $state<Record<string, { title: string; slug: string; icon: string | null }>>({});
   let depInstalled = $state<string[]>([]);
   let pickedVersionId = $state<string | null>(null);
-  let depPrompt = $state<{ version: MrVersion; items: DepItem[] } | null>(null);
+  let depPrompt = $state<{ version: MrVersion; items: DepItem[]; resolved?: MrVersion[]; present?: boolean; problem?:string } | null>(null);
   let depBusy = $state(false);
 
   /// 连点两个项目时，只让最后一次的结果落地（Modrinth 全量版本可能好几十秒）。
@@ -2200,16 +2358,22 @@
   }
 
   /// 已装 modid 只在第一次用到时读一次。
+  let scannedDirectory = "";
   async function ensureInstalledMods() {
-    if (depInstalled.length > 0 || !gameDir) return;
-    try {
-      depInstalled = await api.installedModIds(gameDir, "");
-    } catch {
+    const directory = targetInstance?.gameDirectory;
+    if (!directory || cat !== "mods") {
       depInstalled = [];
+      scannedDirectory = "";
+      return;
+    }
+    if (directory === scannedDirectory && depInstalled.length) return;
+    const ids = await api.installedModIds(gameDir, directory).catch(() => []);
+    if (directory === targetInstance?.gameDirectory) {
+      scannedDirectory = directory;
+      depInstalled = ids;
     }
   }
 
-  /// 把版本里声明的必需前置补齐项目名，并判断本地有没有。
   async function loadDeps(version: MrVersion | null | undefined) {
     if (!version) return;
     const ids = (version.dependencies ?? [])
@@ -2219,7 +2383,9 @@
     try {
       await ensureInstalledMods();
       if (missingMeta.length > 0) {
-        const loaded = await api.dependencyProjects(missingMeta);
+        const loaded = mrProject && isCurseForge(mrProject)
+          ? Object.fromEntries((await api.referenceDetails("curseforge",missingMeta)).map(item => [item.id,item]))
+          : await api.dependencyProjects(missingMeta);
         depMeta = { ...depMeta, ...loaded };
       }
     } catch {
@@ -2296,15 +2462,19 @@
     reference?: MrVersion | null
   ): Promise<MrVersion | null> {
     try {
-      const game = reference?.gameVersions?.[0] ?? selectedGame;
-      const loader = reference?.loaders?.[0] ?? activeLoader();
-      const list = await api.modrinthVersions(id, game, loader);
-      const sameGame = (item: MrVersion) => !game || item.gameVersions.includes(game);
-      const sameLoader = (item: MrVersion) =>
-        !loader || item.loaders.length === 0 || item.loaders.includes(loader);
-      const exact = list.filter((item) => sameGame(item) && sameLoader(item));
-      const byLoader = list.filter((item) => sameLoader(item));
-      const pool = exact.length > 0 ? exact : byLoader.length > 0 ? byLoader : list;
+      const games = reference?.gameVersions ?? [];
+      const loaders = reference?.loaders.map(name => name.toLowerCase()) ?? [];
+      const game = [targetInstance?.gameVersion, mrGame, ...games].find(value => value && games.includes(value));
+      const loader = [targetLoader, activeLoader(), ...loaders].find(value => value && loaders.includes(value));
+      const pinned = reference?.dependencies?.find(dep => dep.projectId === id)?.versionId;
+      if (!game && !pinned) return null;
+      const versionsFor = mrProject && isCurseForge(mrProject) ? api.curseforgeVersions : api.modrinthVersions;
+      const list = await versionsFor(id, game ?? null, loader ?? null);
+      const pool = list.filter(item =>
+        (!pinned || pinned === item.id) &&
+        (!game || item.gameVersions.includes(game)) &&
+        (!loader || !item.loaders.length || item.loaders.some(name => name.toLowerCase() === loader))
+      );
       const sorted = [...pool].sort((a, b) => {
         const release = Number(b.versionType === "release") - Number(a.versionType === "release");
         return release !== 0 ? release : b.datePublished.localeCompare(a.datePublished);
@@ -2358,6 +2528,12 @@
 
   async function mrOpen(project: MrProject) {
     const seq = ++mrOpenSeq;
+    detailView = "summary";
+    managing = false;
+    fileError = "";
+    depPrompt = null;
+    depStack = [];
+    blockDeps = {};
     mrProject = project;
     mrVersions = [];
     mrTranslation = null;
@@ -2366,7 +2542,7 @@
       const id = project.id;
       void api.projectTranslation(source, id).then((text) => {
         if (mrProject?.id === id) mrTranslation = text;
-      });
+      }).catch(() => {});
     }
     mrWiki = null;
     mrFilePage = 1;
@@ -2378,10 +2554,9 @@
     leftCollapsed = false;
     fileBusy = true;
     try {
-      const game = selectedGame;
-      const loader = activeLoader();
+      // 左侧筛选只影响推荐，切换目标或手选历史版本时仍需完整目录。
       const fromCurseForge = isCurseForge(project);
-      const cacheKey = `${project.id}|${game ?? ""}|${loader ?? ""}`;
+      const cacheKey = sourceOf(project) + "|" + project.id;
       const cached = mrVersionCache.get(cacheKey);
       // 百科按钮只对有词条的项目出现；查表是本地 JSON，失败就当没有。
       if (isFtb(project)) {
@@ -2397,18 +2572,18 @@
       const loaded = cached
         ? cached
         : isFtb(project)
-          ? await api.ftbVersions(project.id, game, loader)
+          ? await api.ftbVersions(project.id)
           : fromCurseForge
-            ? await api.curseforgeVersions(project.id, game, loader)
-            : await api.modrinthVersions(project.id, game, loader);
+            ? await retryGateway(() => api.curseforgeVersions(project.id), () => seq === mrOpenSeq)
+            : await api.modrinthVersions(project.id);
       if (seq !== mrOpenSeq) return;
       mrVersions = loaded;
       pickedVersionId = loaded[0]?.id ?? null;
-      void loadDeps(loaded[0]);
       if (!cached && loaded.length > 0) mrVersionCache.set(cacheKey, loaded);
     } catch (e) {
       if (seq === mrOpenSeq) {
-        showError("读取版本列表失败", "这个项目的文件没取回来。", String(e));
+        fileError = isCurseForge(project) && cfReason(e)
+          ? "CurseForge" + cfReason(e) + " 暂时无法读取文件列表" : String(e);
       }
     } finally {
       if (seq === mrOpenSeq) fileBusy = false;
@@ -2560,17 +2735,18 @@
 
   async function installPack(version: MrVersion) {
     const dir = gameDir;
-    const name = mrProject?.title ?? null;
+    const project = mrProject;
+    const name = project?.title ?? null;
     announce(`开始安装整合包 ${version.versionNumber}`);
     const task = submitResumable(
       `${name ?? "整合包"} ${version.versionNumber}`,
       dir,
       async () => {
         try {
-          const ftb = mrProject ? isFtb(mrProject) : false;
+          const ftb = project ? isFtb(project) : false;
           // 数字 id 是 CurseForge，其余是 Modrinth；FTB 走另一条命令。装进实例后靠这份
           // 来源信息「检查更新」，包里自己的 manifest 认不出来。
-          const projectId = mrProject?.id ?? null;
+          const projectId = project?.id ?? null;
           const projectSource = ftb
             ? "ftb"
             : projectId && /^\d+$/.test(projectId)
@@ -2579,12 +2755,12 @@
           const summary = ftb
             ? await api.installFtb({
                 gameDir: dir,
-                project: mrProject?.id ?? "",
+                project: projectId ?? "",
                 version: version.id.split(":")[1] ?? version.id,
                 name,
                 javaPath: null,
                 strategy,
-                iconUrl: mrProject?.iconUrl ?? null
+                iconUrl: project?.iconUrl ?? null
               }, task.id)
             : await api.installModpack({
                 gameDir: dir,
@@ -2595,13 +2771,13 @@
                 javaPath: null,
                 strategy,
                 threads,
-                iconUrl: mrProject?.iconUrl ?? null,
+                iconUrl: project?.iconUrl ?? null,
                 size: version.fileSize,
-                source: mrProject ? projectSource : null,
+                source: project ? projectSource : null,
                 projectId,
-                projectName: mrProject?.title ?? null
+                projectName: name
               }, task.id);
-          await rememberPack(summary.versionId, version.versionNumber);
+          await rememberPack(summary.versionId, version.versionNumber, project);
           await loadManifest(true);
           return reportPack(summary);
         } finally {
@@ -2615,7 +2791,13 @@
 
   /// 系统保存对话框只弹一次：默认目录按落点规则算，用户在对话框里改到哪就下到哪。
   async function pickSaveDir(version: MrVersion): Promise<string | null> {
-    const dir = await prepareDir(targetFor(version));
+    const dest = targetFor(version);
+    if (!dest) {
+      showError("无法确定下载位置", "请检查游戏目录后重试。");
+      return null;
+    }
+    const dir = await prepareDir(dest);
+    if ((cat !== "packs" && instanceFor(version)) || settings?.askSaveLocation === false) return dir;
     const picked = await saveDialog({
       defaultPath: dir ? `${dir}\\${version.fileName}` : version.fileName,
       filters: [{ name: "文件", extensions: [version.fileName.split(".").pop() ?? "jar"] }]
@@ -2627,52 +2809,134 @@
   /// 把一个文件下到指定目录，各自一张任务卡。
   function downloadInto(version: MrVersion, dir: string, fromDependency = false) {
     const kind = CATEGORIES.find((item) => item.id === cat)?.label ?? cat;
-    const title = `${kind} · ${mrProject?.title ?? "内容"} ${version.versionNumber}`;
-    announce(`已加入下载队列：${version.fileName}`);
-    submitTask(title, dir, async () => {
+    const project = fromDependency ? null : mrProject;
+    const format = settings?.fileNameFormat;
+    const title = fromDependency ? "前置 · " + version.fileName
+      : kind + " · " + (project?.title ?? "内容") + " " + version.versionNumber;
+    announce("已加入下载队列：" + version.fileName);
+    const task = submitTask(title, dir, async () => {
       const written = await api.modrinthDownload(
-        version.fileUrl,
-        dir,
-        version.fileName,
-        mrProject?.slug,
-        mrProject?.title,
-        settings?.fileNameFormat
+        version.fileUrl, dir, version.fileName, project?.slug, project?.title,
+        format, task.id, version.fileSize
       );
-      return { note: `已保存 ${baseName(written)}`, output: { path: written, kind: "file" as const } };
+      depInstalled = [];
+      return { note: "已保存 " + baseName(written), output: { path: written, kind: "file" as const } };
     });
-    void fromDependency;
+    task.retryable = true;
   }
 
-  /// 点「下载」：先看这个文件缺哪些必需前置，缺就弹窗让你选「一起装 / 只装本体 / 取消」。
-  async function requestDownload(version: MrVersion) {
-    await loadDeps(version);
-    const missing = requiredDeps(version).filter((item) => !item.installed);
-    if (missing.length === 0) {
-      const dir = await pickSaveDir(version);
-      if (dir) downloadInto(version, dir);
+  async function startResource(file:MrVersion, button:HTMLButtonElement) {
+    if (!gameDir) return showError("无法确定下载位置", "请检查游戏目录后重试。");
+    if (depBusy || !acceptsFile(file)) return;
+    if (autoPack) return installPack(file);
+    if (cat === "worlds") return installWorld(file);
+    const bounds = button.getBoundingClientRect();
+    if (await requestDownload(file)) launchInstallFlight(bounds);
+  }
+
+  // 与高级管理共用版本锁、循环依赖和已安装文件判断。只按需补齐必需前置。
+  async function planRequired(project:MrProject, version:MrVersion, current:()=>boolean) {
+    const root = project.id;
+    const target = instanceFor(version);
+    const installed = target?.gameDirectory ? await api.listMods(gameDir,target.gameDirectory) : [];
+    const catalogs = new Map<string,Catalog>([[root,{files:[version]}]]);
+    const source = isCurseForge(project) ? "curseforge" : "modrinth";
+    const getVersions = source === "curseforge" ? api.curseforgeVersions : api.modrinthVersions;
+    const game = target?.gameVersion || (version.gameVersions.includes(mrGame) ? mrGame : "");
+    const loader = version.loaders.find(l => (target?.loaders ?? [mrLoader]).some(t => t.toLowerCase() === l.toLowerCase()))?.toLowerCase() ?? "";
+    const options = {root,game,loader,catalogs,installed,choices:new Map<string,string>(),extras:new Set<string>()};
+    let plan = planMods(options);
+    while (plan.pending.length && current()) {
+      await Promise.all(plan.pending.slice(0,4).map(async id => {
+        try {
+          const fetchFiles = () => getVersions(id,plan.game || null,plan.loader || null);
+          const files = source === "curseforge" ? await retryGateway(fetchFiles,current) : await fetchFiles();
+          catalogs.set(id,{files:[...files].sort(newestFirst)});
+        } catch (e) {
+          catalogs.set(id,{files:[],error:"读取前置失败 · " + String(e)});
+        }
+      }));
+      plan = planMods(options);
+    }
+    if (!current()) return;
+    const missing = plan.downloads.filter(([id]) => id !== root);
+    const ids = [...new Set([...missing.map(([id]) => id),...plan.problems.keys()])].filter(id => id !== root);
+    if (ids.length || plan.problems.size) {
+      const meta = ids.length ? await api.referenceDetails(source,ids).catch(() => []) : [];
+      if (!current()) return;
+      const items = ids.map(id => {
+        const detail = meta.find(item => item.id === id);
+        return { id, title:detail?.title || plan.files.get(id)?.fileName || id, slug:detail?.slug || "", installed:false };
+      });
+      depPrompt = {version,items,resolved:missing.map(([,file]) => file),
+        problem:[...plan.problems.values()].join(" · "),present:plan.present.has(root)};
       return;
     }
-    depPrompt = { version, items: missing };
+    if (plan.present.has(root)) {
+      announce("所选版本已经安装");
+      return;
+    }
+    return true;
+  }
+
+  async function requestDownload(version: MrVersion) {
+    const project = mrProject;
+    const target = downloadTarget;
+    const seq = mrOpenSeq;
+    const current = () => seq === mrOpenSeq && project === mrProject && target === downloadTarget;
+    if (depBusy || !project) return;
+    depBusy = true;
+    try {
+      if (cat === "mods") {
+        if (!await planRequired(project,version,current)) return;
+      } else if (cat !== "packs") {
+        await loadDeps(version);
+        if (!current()) return;
+        const missing = requiredDeps(version).filter(item => !item.installed);
+        if (missing.length) { depPrompt = {version,items:missing}; return; }
+      }
+      if (!current()) return;
+      const dir = await pickSaveDir(version);
+      if (!dir || !current()) return;
+      downloadInto(version,dir);
+      return true;
+    } catch (e) {
+      if (current()) showError("无法检查下载目标","请检查实例目录后重试。",String(e));
+    } finally {
+      depBusy = false;
+    }
   }
 
   async function confirmDownload(withDeps: boolean) {
     const prompt = depPrompt;
-    if (!prompt) return;
+    if (!prompt || depBusy || (withDeps && prompt.problem)) return;
     depPrompt = null;
-    const dir = await pickSaveDir(prompt.version);
-    if (!dir) return;
-    downloadInto(prompt.version, dir);
-    if (!withDeps) return;
+    const project = mrProject;
+    const target = downloadTarget;
     depBusy = true;
     try {
+      const dir = await pickSaveDir(prompt.version);
+      if (!dir || project !== mrProject || target !== downloadTarget) return;
+      if (!withDeps || prompt.resolved) {
+        if (!prompt.present) downloadInto(prompt.version,dir);
+        if (withDeps) for (const file of prompt.resolved ?? []) downloadInto(file,dir,true);
+        return;
+      }
+      const resolved = [];
       for (const dep of prompt.items) {
         const file = await resolveDependencyFile(dep.id, prompt.version);
-        if (file) downloadInto(file, dir, true);
+        if (project !== mrProject || target !== downloadTarget) return;
+        if (!file) {
+          depPrompt = prompt;
+          showError("未能匹配必需前置", dep.title + " 的兼容文件未找到或请求失败。可以重试或选择只下载本体。");
+          return;
+        }
+        resolved.push(file);
       }
+      downloadInto(prompt.version, dir);
+      for (const file of resolved) downloadInto(file, dir, true);
     } finally {
       depBusy = false;
-      depInstalled = [];
-      await ensureInstalledMods();
     }
   }
 
@@ -3199,9 +3463,7 @@
     applyFiltersFor(rail.kind);
     // 拉真正的一页结果：以前这里只把集市缓存的那 12 条摆上来，翻页和「查看全部」都是死的。
     await ensurePage(1);
-    // 打开第一条，右边详情不空着。
-    const first = mrProjects[0];
-    if (first) void mrOpen(first);
+
   }
 
   async function pickFolder() {
@@ -3263,16 +3525,6 @@
   let restored = false;
   let pendingCategory: Category | null = null;
 
-  $effect(() => {
-    const current = cat;
-    void tick().then(() => {
-      const index = CATEGORIES.findIndex((item) => item.id === current);
-      const node = catButtons[index];
-      if (!node) return;
-      catThumb = { left: node.offsetLeft, width: node.offsetWidth, ready: true };
-    });
-  });
-
   async function switchCategory(id: Category) {
     if (!restored) {
       pendingCategory = id;
@@ -3283,9 +3535,17 @@
     // 又因为 !same 为假而不重载，结果就是「点了当前标签，列表变空」。
     if (same) return;
     userPicked = true;
+    mrToken++;
+    mrOpenSeq++;
+    mrBusy = false;
+    advanced = false;
+    tagOpen = false;
+    depPrompt = null;
+    listState = null;
     // 各分类的筛选各存一份：切走前先把自己的记下，切回来再摆出来。
     saveFiltersFor(cat);
     cat = id;
+    installing=false;
     mrProject = null;
     mrVersions = [];
     if (MR_TYPES[id]) {
@@ -3344,7 +3604,7 @@
           gameVersions: stored.gameVersions ?? [],
           chineseTitle: stored.chineseTitle ?? null
         };
-      await mrOpen(project);
+      void mrOpen(project);
       if (saved.loaderFilter) fileLoader = saved.loaderFilter;
       if (saved.expanded?.length) fileExpanded = new Set(saved.expanded);
     }
@@ -3358,6 +3618,22 @@
     const pending = pendingCategory;
     pendingCategory = null;
     if (pending) void switchCategory(pending);
+  }
+
+  function closeProject() {
+    mrOpenSeq++;
+    managing = false;
+    depPrompt = null;
+    mrProject = null;
+    fileBusy = false;
+    mrVersions = [];
+    mrFilePage = 1;
+    fileLoader = null;
+    fileEnvironment = null;
+    fileExpanded = new Set();
+    leftCollapsed = false;
+    persistState();
+    void tick().then(() => listEl?.querySelector<HTMLButtonElement>(".mr-item")?.focus({preventScroll:true}));
   }
 
   /// Esc：先关右侧详情；都没有就交给别的处理（不做全局返回）。
@@ -3387,15 +3663,12 @@
       event.stopPropagation();
       return;
     }
-    if (mrProject) {
-      mrProject = null;
-      mrVersions = [];
-      mrFilePage = 1;
-      fileLoader = null;
-      fileEnvironment = null;
-      fileExpanded = new Set();
-      leftCollapsed = false;
-      persistState();
+    if (depPrompt) {
+      depPrompt = null;
+      event.preventDefault();
+      event.stopPropagation();
+    } else if (mrProject) {
+      detailBack();
       event.preventDefault();
       event.stopPropagation();
     }
@@ -3432,6 +3705,11 @@
 
     finishRestore();
     stateRestored = true;
+    const shortcut = CATEGORIES.find(item => item.id === page.url.searchParams.get("category"));
+    if (shortcut) {
+      if (shortcut.id === cat && mrProject) closeProject();
+      else void switchCategory(shortcut.id);
+    }
     // 实例页的「详情 / 下载」带着搜索词过来：落到对应分类直接搜，然后把参数抹掉。
     const preset = page.url.searchParams.get("mod");
     if (preset !== null) {
@@ -3548,46 +3826,111 @@
 
   onDestroy(() => {
     persistState();
+    mrToken++;
+    mrOpenSeq++;
     window.removeEventListener("keydown", onEscape, true);
     document.removeEventListener("pointerdown", onDocPointer);
     for (const stop of unlisten) stop();
   });
   import BackButton from "$lib/components/BackButton.svelte";
+  function categoryMarker(nav: HTMLElement, selected: string) {
+    function position() {
+      const button = nav.querySelector<HTMLElement>(".cat.on");
+      if (!button) return;
+      nav.style.setProperty("--tab-x", button.offsetLeft + "px");
+      nav.style.setProperty("--tab-width", button.offsetWidth + "px");
+      nav.style.setProperty("--tab-y", button.offsetTop + "px");
+      nav.style.setProperty("--tab-height", button.offsetHeight + "px");
+    }
+    const observer = new ResizeObserver(position);
+    observer.observe(nav);
+    nav.querySelectorAll(".cat").forEach(el => observer.observe(el));
+    position();
+    return {
+      update(next: string) {
+        if (selected !== next) queueMicrotask(position);
+        selected = next;
+      },
+      destroy() { observer.disconnect(); }
+    };
+  }
 </script>
 
-<div class="page">
+{#snippet projectRow(item: MrProject, showSupport: boolean)}
+  <ProjectIcon project={item} />
+  <span class="mr-text">
+    <span class="mr-head">
+      <span class="mr-title">{item.chineseTitle || item.title}</span>
+      {#if item.chineseTitle && item.chineseTitle !== item.title}
+        <span class="mr-sub">{item.title}</span>
+      {/if}
+    </span>
+    {#if showSupport && supportText(item)}<span class="mr-support">{supportText(item)}</span>{/if}
+    {#if item.description}<span class="mr-desc">{item.description}</span>{/if}
+    <span class="mr-meta">
+      {#if orbit.enabled}
+        <span class="author">{item.author}</span>
+        <span>{formatCount(item.downloads)} 次下载</span>
+      {:else}
+        <span>{item.author} · {formatCount(item.downloads)} 次下载</span>
+      {/if}
+      <span class="mr-source">{sourceOf(item)}</span>
+    </span>
+  </span>
+{/snippet}
+
+<div class="page" class:classic={!orbit.enabled}>
+  {#if !orbit.enabled || !simpleDetail}
   <header class="head">
     <BackButton />
-<h1>下载</h1>
-    {#if manifestAgeMs > 60_000}
+    <h1>下载</h1>
+    {#if threeColumns}
+      <button class="btn" onclick={detailBack}>返回详情</button>
+    {/if}
+    {#if !orbit.enabled && !simpleDetail && MR_TYPES[cat] && cat !== "packs"}
+      <div class="destination">
+        <span>{cat === "worlds" ? "存档位置" : "下载到"}</span>
+        <Dropdown label="目标实例" value={downloadTarget}
+          options={cat === "worlds" ? [{value:"", label:"共享存档"}, ...dirOptions.slice(1)] : dirOptions}
+          onchange={(value) => {
+            setDirPick(cat, value || "@downloads");
+            depInstalled = [];
+          }}/>
+      </div>
+      {#if targetInstance?.gameVersion && !mrProject}
+        <button class="btn match" onclick={matchTarget} title="按目标实例筛选兼容资源">
+          匹配 {targetInstance.gameVersion} {cat === "mods" ? targetLoader ?? "" : ""}
+        </button>
+      {/if}
+    {/if}
+    {#if !orbit.enabled && manifestAgeMs > 60_000 && cat === "minecraft"}
       <span class="dim">清单缓存于 {Math.round(manifestAgeMs / 60_000)} 分钟前</span>
     {/if}
-    <div class="spacer"></div>
-    {#if cat === "packs"}
+    {#if !orbit.enabled}<div class="spacer"></div>{/if}
+    {#if !orbit.enabled && cat === "packs"}
       <button class="btn" onclick={importPack} disabled={!gameDir || mrBusy}>导入整合包</button>
     {/if}
-    <button class="btn" onclick={() => loadManifest(true)} disabled={loading}>刷新清单</button>
+    {#if orbit.enabled || cat === "minecraft" || cat === "packages"}
+      <button class="btn" onclick={() => loadManifest(true)} disabled={loading}>刷新清单</button>
+    {/if}
+    {#if !orbit.enabled}<a class="btn" href="/tasks">下载任务</a>{/if}
   </header>
+  {/if}
 
-  <nav class="cats">
-    <span
-      class="cats-thumb"
-      class:ready={catThumb.ready}
-      style="width: {catThumb.width}px; transform: translateX({catThumb.left}px)"
-    ></span>
-    {#each CATEGORIES as item, index (item.id)}
+  {#if !orbit.enabled}<nav class="cats" use:categoryMarker={cat}>
+    {#each CATEGORIES as item (item.id)}
       <button
-        bind:this={catButtons[index]}
+        aria-pressed={cat === item.id}
         class="cat"
         class:on={cat === item.id}
-        onclick={() => void switchCategory(item.id)}>{item.label}</button
+        onclick={() => void switchCategory(item.id)}>{!orbit.enabled && item.id === "all" ? "发现" : item.label}</button
       >
     {/each}
-  </nav>
+  </nav>{/if}
 
 
   {#if cat === "minecraft"}
-  <div class="split">
+  <div class="split game-split" class:reading={installing && !!selected}>
     <section class="list panel">
       <div class="tools">
         <input placeholder="搜索版本…" bind:value={query} />
@@ -3604,20 +3947,15 @@
               <button
                 class="row"
                 class:active={selected?.id === version.id}
-                onclick={() => {
-                  selected = version;
-                  clearLoaders();
-                  entries = {};
-                  typeFilter = {};
-                  active = null;
-                  void probeLoaders();
-                }}
+                onclick={() => chooseGame(version)}
               >
                 <span class="id">{version.id}</span>
                 <span class="kind {badge.tone}" title={badge.label}>{badge.letter}</span>
                 <span class="date">{version.releaseTime.slice(0, 10)}</span>
               </button>
             </li>
+          {:else}
+            <li class="dim pad">没有匹配的版本，请调整关键词或分类。</li>
           {/each}
         </ul>
       {/if}
@@ -3625,6 +3963,7 @@
 
     <section class="detail panel">
       {#if selected}
+        {#if orbit.enabled}<button class="btn back-results" onclick={()=>installing=false}>← 选择其他版本</button>{/if}
         <header class="detail-head">
           <h2>{selected.id}</h2>
           <span class="tag">{selected.type}</span>
@@ -3653,7 +3992,8 @@
 
         </div>
 
-        <label class="field">
+        <label class="field orbit-field">
+          <OrbitFieldIcon name="folder" />
           <span class="label">实例名</span>
           <input
             bind:value={instName}
@@ -3662,14 +4002,17 @@
             placeholder={defaultName}
           />
           {#if nameTaken}
-            <p class="hint error">版本 {instName} 已存在，请换一个名字。</p>
+            <p class="hint error">实例名「{instName.trim() || defaultName}」已占用或不可用，请换一个名字。</p>
+          {:else if nameError}
+            <p class="hint error">无法检查实例名，请重新输入。{nameError}</p>
           {/if}
         </label>
 
         {#each chosen as kind (kind)}
           {@const options = visible(kind)}
           {@const current = options.find((item) => item.version === picked[kind]) ?? options[0]}
-          <div class="loader-row">
+          <div class="loader-row orbit-field">
+            <OrbitFieldIcon name="box" />
             <span class="label">{LOADER_NAME[kind]}</span>
             {#if failed[kind]}
               <span class="loader-state">未拉取到</span>
@@ -3752,7 +4095,8 @@
           <div class="extra-mods">
             {#each extras as mod (mod.key)}
               {@const blocked = CLEANROOM_EXCLUSIVE.includes(mod.key) && CLEANROOM_EXCLUSIVE.some((other) => other !== mod.key && extraPicked[other])}
-              <div class="field" class:dimmed={blocked}>
+              <div class="field orbit-field" class:dimmed={blocked}>
+                <OrbitFieldIcon name="box" />
                 <span class="label">{mod.label}</span>
                 <Dropdown
                   value={extraPicked[mod.key] ?? ""}
@@ -3783,15 +4127,22 @@
               launchInstallFlight(installButton?.getBoundingClientRect() ?? null);
               void install();
             }}
-            disabled={waiting || !selected || nameTaken || missingBuild.length > 0}
+            disabled={waiting || !selected || !gameDir || checkingName || !!nameError || nameTaken || missingBuild.length > 0}
           >
-            安装
+            {checkingName ? "检查中…" : "安装"}
           </button>
         </div>
 
+      {:else if !orbit.enabled}
+        <div class="choose-game">
+          <h2>选择游戏版本</h2>
+          <p class="dim">从左侧选择版本，再配置加载器和实例名称。</p>
+          {#if shown.length && !loading}
+            <button class="btn" onclick={() => chooseGame(shown[0])}>配置 {shown[0].id}</button>
+          {/if}
+        </div>
       {/if}
-    
-</section>
+    </section>
   </div>
   {:else if cat === "all"}
     <div class="market">
@@ -3807,6 +4158,22 @@
             <button class="btn" onclick={() => void loadRails(true)}>重试</button>
           {/if}
         </section>
+      {:else if orbit.enabled}
+        {#each RAILS as rail (rail.id)}
+          {@const projects = rails[rail.id] ?? []}
+          {#if projects.length}
+            <header class="rail-head">
+              <h3>{rail.title}</h3>
+              <button class="rail-more" onclick={() => void showRail(rail)}>查看全部 →</button>
+            </header>
+            {#each projects.slice(0, 3) as item (item.id)}
+              <button class="mr-item" onclick={() => openFromMarket(rail.kind, item, projects)}>
+                {@render projectRow(item, false)}
+              </button>
+            {/each}
+          {/if}
+        {/each}
+        {#if railsBusy}<p class="dim rail-loading">正在加载更多资源…</p>{/if}
       {:else}
         {#if hero.length > 0}
           <section class="hero-row">
@@ -3995,18 +4362,32 @@
     </div>
 
   {:else if MR_TYPES[cat]}
-    <div class="split" style="grid-template-columns: {settings?.splitRatio ?? 38}% minmax(0, 1fr)">
+    <div class="split resources" class:reading={!!mrProject} class:three={threeColumns} class:preview={simpleDetail}
+      style:--left={leftWidth+"%"} style:--right={rightWidth+"%"}
+      style:grid-template-columns={threeColumns ? "calc(var(--left) - 6px) minmax(0,1fr) calc(var(--right) - 6px)" : (settings?.splitRatio ?? 38)+"% minmax(0, 1fr)"}>
       <section class="list panel" bind:this={listEl}>
         <div class="tools">
+          <div class="search-row" class:pack-search={orbit.enabled && cat === "packs"}>
           <input
+            aria-label="搜索资源"
             class="search"
             bind:value={mrQuery}
-            placeholder={MR_HINT[MR_TYPES[cat] ?? ""] ?? "搜索"}
+            placeholder={threeColumns ? "搜索模组" : MR_HINT[MR_TYPES[cat] ?? ""] ?? "搜索"}
             onkeydown={(event) => {
-              if (event.key === "Enter") void mrSearch();
+              if (event.key === "Enter" && !event.isComposing) void mrSearch();
             }}
           />
-          <div class="filters">
+          {#if !orbit.enabled}
+            <button class="btn primary" onclick={() => mrSearch()}>搜索</button>
+            <button class="btn" aria-expanded={advanced} onclick={() => advanced = !advanced}>
+              {threeColumns ? (advanced ? "收起" : "筛选") : (advanced ? "收起筛选" : "更多筛选")}
+            </button>
+            {#if !threeColumns}<button class="btn ghost" onclick={resetFilters}>重置</button>{/if}
+          {:else if cat === "packs"}
+            <button class="btn" onclick={importPack} disabled={!gameDir || mrBusy}>导入整合包</button>
+          {/if}
+          </div>
+          <div class="filters" class:collapsed={threeColumns && !advanced}>
             <Dropdown
               value={cat === "worlds" ? "curseforge" : mrSource}
               label="来源"
@@ -4044,6 +4425,7 @@
                 options={loaderOptions}
               />
             {/if}
+            {#if orbit.enabled || advanced}
             <div class="tag-select" class:open={tagOpen}>
               <button
                 class="tag-btn"
@@ -4051,7 +4433,7 @@
                 aria-haspopup="listbox"
                 aria-expanded={tagOpen}
               >
-                <span class="tag-value">{mrTag.name}</span>
+                <span class="tag-value">{mrTag.name === "全部" ? "全部分类" : mrTag.name}</span>
                 <span class="caret" aria-hidden="true"></span>
               </button>
               {#if tagOpen}
@@ -4080,16 +4462,18 @@
                 bind:value={mrEnv}
                 label="支持端"
                 onchange={() => mrSearch()}
-                options={SIDES.map((item) => ({ value: item.value, label: item.label }))}
+                options={SIDES.map((item) => ({ value: item.value, label: item.value === "all" ? "全部支持端" : item.label }))}
               />
             {/if}
-            {#if cat === "packs" || cat === "shaders" || cat === "resourcepacks" || cat === "datapacks"}
+            {/if}
+            {#if threeColumns}<button class="btn ghost" onclick={resetFilters}>重置筛选</button>{/if}
+            {#if orbit.enabled && (cat === "packs" || cat === "shaders" || cat === "resourcepacks" || cat === "datapacks")}
               <button class="btn" onclick={() => mrSearch()} disabled={mrBusy}>搜索</button>
             {/if}
           </div>
-          {#if cat === "mods"}
+          {#if orbit.enabled && cat === "mods"}
             <button class="btn" onclick={() => mrSearch()} disabled={mrBusy}>搜索</button>
-          {:else if cat === "worlds"}
+          {:else if orbit.enabled && cat === "worlds"}
             <button class="btn wide" onclick={() => mrSearch()} disabled={mrBusy}>搜索</button>
           {/if}
         </div>
@@ -4107,11 +4491,15 @@
           </ul>
         {/if}
         {#if listSourceWarning}
-          <p class="rail-warn">{listSourceWarning}</p>
+          <div class="rail-warn">{listSourceWarning}
+            {#if mrSources.length}<button class="btn" disabled={mrBusy} onclick={retrySources}>重试失败来源</button>{/if}
+          </div>
+        {:else if mrLoaded && !mrBusy && !mrProjects.length}
+          <div class="empty-search">没有匹配的资源。<button class="btn" onclick={resetFilters}>清空筛选</button></div>
         {/if}
         {#if mrProjects.length > 0}
           <p class="dim small">
-            共 {Math.max(mrTotal, mrProjects.length)} 个结果 · 每页 {mrPageSize} 条 · 第 {mrPage} / {mrPageCount} 页
+            {listEnded ? "共" : "约"} {Math.max(mrTotal, mrProjects.length)} 个结果 · 第 {mrPage} / {mrPageCount} 页{mrBusy ? "　正在合并结果…" : ""}
           </p>
         {/if}
         {#if listHint}
@@ -4121,23 +4509,7 @@
           {#each mrProjects as item (item.id)}
             <li>
               <button class="mr-item" class:active={mrProject?.id === item.id} onclick={() => mrOpen(item)}>
-                <ProjectIcon project={item} />
-                <span class="mr-text">
-                  <span class="mr-head">
-                    <span class="mr-title">{item.chineseTitle ?? item.title}</span>
-                    {#if item.chineseTitle}
-                      <span class="mr-sub">{item.title}</span>
-                    {/if}
-                  </span>
-                  {#if supportText(item)}
-                    <span class="mr-support">{supportText(item)}</span>
-                  {/if}
-                  <span class="mr-desc">{item.description}</span>
-                  <span class="mr-meta">
-                    <span>{item.author} · {formatCount(item.downloads)} 次下载</span>
-                    <span class="mr-source">{sourceOf(item)}</span>
-                  </span>
-                </span>
+                {@render projectRow(item, true)}
               </button>
             </li>
           {/each}
@@ -4174,9 +4546,49 @@
         {/if}
       </section>
 
-      <section class="detail panel">
+      {#if threeColumns}
+        {#each [true, false] as left}
+          <button class="divider" class:left aria-label={left ? "调整资源栏宽度" : "调整版本栏宽度"}
+            onpointerdown={(event) => event.currentTarget.setPointerCapture(event.pointerId)}
+            onpointermove={(event) => dragColumn(event,left)}
+            ondblclick={() => { leftWidth = 32; rightWidth = 32; }}
+            onkeydown={(event) => {
+              if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+              event.preventDefault();
+              adjustWidth(left, (left ? leftWidth : rightWidth) + ((event.key === "ArrowRight") === left ? 1 : -1));
+            }}></button>
+        {/each}
+        {#key JSON.stringify([mrProject?.id, downloadTarget, gameDir, targetInstance?.gameVersion, targetLoader])}
+          <ModWorkbench project={mrProject} files={mrVersions} loading={fileBusy}
+            source={mrProject && isCurseForge(mrProject) ? "curseforge" : "modrinth"}
+            target={targetInstance} {gameDir} loader={targetLoader}
+            initialGame={mrGame} initialLoader={mrLoader}
+            translation={mrTranslation} wiki={mrWiki} sizeText={formatSize}
+            retry={() => mrProject && void mrOpen(mrProject)}
+            queue={downloadInto}
+            favorite={() => mrProject && void openFavPick(mrProject)}
+            homepage={() => mrProject && void api.openUrl(projectUrl(mrProject))}
+            copy={() => mrProject && void copyText(projectUrl(mrProject))}/>
+        {/key}
+      {:else}
+      <section class="detail panel" bind:this={detailEl} class:overview={simpleDetail} class:summary={simpleDetail && detailView === "summary"}>
         {#if mrProject}
           {@const project = mrProject}
+          {#if simpleDetail}
+            {#key JSON.stringify([project.id,downloadTarget,gameDir,cat])}
+              <ResourceDetail {project} files={mrVersions} category={cat} source={sourceOf(project)}
+                target={detailTargets.length ? targetInstance : undefined} destinations={detailTargets}
+                setTarget={changeTarget} accept={acceptsFile} translation={mrTranslation} wiki={mrWiki}
+                loading={fileBusy} error={fileError} busy={depBusy} bind:view={detailView}
+                initialGame={mrGame.trim()} initialLoader={activeLoader() ?? ""}
+                action={autoPack || autoWorld || (cat !== "packs" && cat !== "worlds" && targetInstance && cat !== "datapacks") ? "下载并安装" : "下载文件"}
+                start={startResource} sizeText={formatSize} back={detailBack} advanced={() => managing=true}
+                retry={() => void mrOpen(project)} favorite={() => openFavPick(project)}
+                homepage={() => void api.openUrl(projectUrl(project))}
+                copy={text => void copyText(text ?? projectUrl(project))}/>
+            {/key}
+          {:else}
+          <button class="btn back-results" onclick={detailBack}>← 返回详情</button>
           <header class="comp-head">
             <ProjectIcon {project} size={44} />
             <div class="comp-title">
@@ -4199,6 +4611,9 @@
             </div>
           </header>
 
+          {#if targetInstance && cat !== "packs" && cat !== "worlds" && mrVersions.length && !mrVersions.some(file => instanceAccepts(targetInstance!, file))}
+            <p class="rail-warn">当前文件列表与 {targetInstance.id} 不匹配，默认另存到下载文件夹。</p>
+          {/if}
           {#if mrTranslation}
             <p class="comp-desc-line">{mrTranslation}</p>
           {/if}
@@ -4206,7 +4621,7 @@
           {#if fileBusy && mrVersions.length === 0}
             <p class="dim small">
               正在读取文件列表…
-              {selected ? "" : "（没选实例时要取回全部版本，可能要十几秒）"}
+              {mrGame ? "" : "（正在读取全部游戏版本）"}
             </p>
           {/if}
           <div class="comp-actions">
@@ -4220,28 +4635,35 @@
             <button class="btn ghost" onclick={() => copyText(projectUrl(project))}>复制链接</button>
             <button class="btn ghost" onclick={() => openFavPick(project)}>☆ 收藏</button>
           </div>
+          {/if}
 
           {#if depPrompt}
             <div class="dep-backdrop" role="presentation" onclick={() => (depPrompt = null)}>
-              <div class="dep-modal" role="dialog" onclick={(event) => event.stopPropagation()}>
-                <h3>需要前置</h3>
+              <div class="dep-modal" role="dialog" aria-label="必需前置" tabindex="-1" onclick={(event) => event.stopPropagation()}>
+                <h3>{depPrompt.problem ? "前置需要处理" : "缺少必需前置"}</h3>
+                {#if depPrompt.problem}<p>{depPrompt.problem}</p>{/if}
                 <ul class="dep-modal-list">
                   {#each depPrompt.items as dep (dep.id)}
                     <li>
                       <span class="dep-name">{dep.title}</span>
-                      <span class="dep-state">未安装</span>
+                      <span class="dep-state">{depPrompt.problem ? "待检查" : "未安装"}</span>
                     </li>
                   {/each}
                 </ul>
                 <div class="dep-modal-actions">
-                  <button class="btn" onclick={() => void confirmDownload(true)}>一起装</button>
-                  <button class="btn ghost" onclick={() => void confirmDownload(false)}>只装本体</button>
+                  {#if depPrompt.problem}
+                    <button class="btn" onclick={() => { const file = depPrompt!.version; depPrompt=null; void requestDownload(file); }}>重试</button>
+                  {:else}
+                    <button class="btn primary" onclick={() => void confirmDownload(true)}>{depPrompt.present ? "补齐前置" : "一起下载"}</button>
+                  {/if}
+                  {#if !depPrompt.present}<button class="btn ghost" onclick={() => void confirmDownload(false)}>只下载本体</button>{/if}
                   <button class="btn ghost" onclick={() => (depPrompt = null)}>取消</button>
                 </div>
               </div>
             </div>
           {/if}
 
+          {#if !simpleDetail}
           {#if depView}
             <div class="dep-backdrop" role="presentation" onclick={() => depBack()}>
               <div
@@ -4406,8 +4828,8 @@
                     <span class="mr-meta">
                       {item.gameVersions.slice(0, 4).join(" / ")}{item.loaders.length > 0 ? ` · ${item.loaders.map(loaderName).join(" / ")}` : ""}{item.fileSize > 0 ? ` · ${formatSize(item.fileSize)}` : ""}{item.datePublished ? ` · ${item.datePublished.slice(0, 10)}` : ""}
                     </span>
-                    {#if settings?.compatWarning && selected && !item.gameVersions.includes(selectedGame ?? "")}
-                      <span class="mr-warn">与实例 {selected.id} 的版本不匹配，仍然可以下载</span>
+                    {#if targetInstance && !instanceAccepts(targetInstance, item) && cat !== "packs" && cat !== "worlds"}
+                      <span class="mr-warn">与 {targetInstance.id} 不匹配，将另存到下载文件夹</span>
                     {/if}
                   </div>
                   {#if cat === "packs" && (settings?.modpackInstall ?? true)}
@@ -4416,6 +4838,12 @@
                     <button class="btn" onclick={(event) => { event.stopPropagation(); installWorld(item); }} disabled={mrBusy}>
                       {(settings?.worldExtract ?? true) ? "安装" : "下载"}
                     </button>
+                  {:else}
+                    <button class="btn primary" disabled={depBusy || !gameDir}
+                      onclick={(event) => {
+                        event.stopPropagation();
+                        void mrDownload(item);
+                      }}>下载</button>
                   {/if}
                 </li>
               {/each}
@@ -4424,7 +4852,8 @@
 
           <div class="filter-card">
             <div class="filter-row">
-              <span class="filter-pair">
+              <span class="filter-pair orbit-field">
+                <OrbitFieldIcon name="list" />
                 <span class="filter-label">游戏版本：</span>
                 <Dropdown
                   value={fileGame ?? "all"}
@@ -4436,7 +4865,8 @@
                   ]}
                 />
               </span>
-              <span class="filter-pair">
+              <span class="filter-pair orbit-field">
+                <OrbitFieldIcon name="box" />
                 <span class="filter-label">加载器：</span>
                 <Dropdown
                   value={fileLoader ?? "all"}
@@ -4448,7 +4878,8 @@
                   ]}
                 />
               </span>
-              <span class="filter-pair">
+              <span class="filter-pair orbit-field">
+                <OrbitFieldIcon name="server" />
                 <span class="filter-label">客户端/服务端：</span>
                 <Dropdown
                   value={fileEnvironment ?? "all"}
@@ -4511,8 +4942,10 @@
               </section>
             {/each}
           {/if}
+          {/if}
         {/if}
       </section>
+      {/if}
     </div>
   {:else if cat === "packages"}
     <div class="split pkg-split">
@@ -4543,7 +4976,8 @@
       <section class="detail panel pkg-form">
         <Segmented bind:value={pkgFilter} options={[{ value: "release", label: "正式版" }, { value: "snapshot", label: "快照" }, { value: "fools", label: "愚人节" }, { value: "all", label: "全部" }]} />
 
-        <label class="field">
+        <label class="field orbit-field">
+          <OrbitFieldIcon name="list" />
           <span class="label">游戏版本</span>
           {#if pkgGames.length === 0}
             <p class="hint">清单里没有这一类的版本。</p>
@@ -4561,7 +4995,8 @@
         </label>
 
         {#if pkgKind !== "minecraft"}
-          <label class="field">
+          <label class="field orbit-field">
+            <OrbitFieldIcon name="box" />
             <span class="label">{PACKAGE_KINDS.find((item) => item.id === pkgKind)?.label} 版本</span>
             {#if pkgLoading}
               <p class="hint">正在读取这个游戏版本可用的加载器版本…</p>
@@ -4732,6 +5167,53 @@
 </div>
 
 <style>
+  .page:not(.classic) { gap:var(--orbit-gap); }
+  .page:not(.classic) .split { grid-template-columns:minmax(0,1fr) !important; }
+  .page:not(.classic) :is(.game-split,.resources).reading > .list,
+  .page:not(.classic) :is(.game-split,.resources):not(.reading) > .detail { display:none; }
+  .page:not(.classic) .split:is(.fav-split,.pkg-split) {
+    display:block; overflow-y:auto;
+  }
+  .page:not(.classic) .split:is(.fav-split,.pkg-split) :is(.list,.detail,ul),
+  .page:not(.classic) .resources :is(.mr-list,.mr-versions) {
+    overflow:visible; max-height:none; flex:none;
+  }
+  .page:not(.classic) .detail { padding:6px; }
+  .page:not(.classic) .tools { padding:6px 2px; }
+  .page:not(.classic) .market { min-width:0; gap:0; padding:0; overflow-x:hidden; }
+  .page:not(.classic) .rail-head { align-items:center; padding:var(--orbit-pad) 4% 2px; margin:0; }
+  .page:not(.classic) .rail-head h3 { font-size:var(--orbit-title); color:var(--accent); }
+  .page:not(.classic) .rail-more { font-size:13px; opacity:1; color:var(--text-2); padding:5px 0; }
+  .page:not(.classic):has(> .head) { gap:6px; }
+  .search-row.pack-search { display:flex; align-items:center; gap:8px; }
+  .pack-search .search { min-width:0; }
+  .pack-search .btn { flex:none; }
+  .page:not(.classic) .back-results { flex:none; align-self:flex-start; }
+  .page:not(.classic) .split .detail > * { flex-shrink:0; }
+  .page:not(.classic) .list > ul { min-width:0; }
+  .page:not(.classic) .game-split .list > ul { padding-block:var(--orbit-pad); }
+  .page:not(.classic) .game-split .row { min-height:calc(30px + 2 * var(--orbit-pad)); padding:var(--orbit-pad) 5%; }
+  .page:not(.classic) .mr-versions li { padding-block:var(--orbit-pad); }
+  .choose-game { margin:auto; text-align:center; }
+  .choose-game p { margin:8px 0 16px; }
+  .page:not(.classic) .game-split .id { font-size:calc(var(--orbit-title) + 1px); font-weight:650; }
+  .page:not(.classic) .mr-item {
+    padding:var(--orbit-pad) 4%; align-items:center; gap:var(--orbit-gap);
+    border-bottom:1px solid var(--border); border-radius:0;
+  }
+  .page:not(.classic) .mr-text { flex:1; gap:calc(var(--orbit-pad) / 3); overflow-wrap:anywhere; }
+  .page:not(.classic) .mr-title { font-size:var(--orbit-title); line-height:1.35; }
+  .page:not(.classic) .mr-desc {
+    font-size:var(--orbit-body); line-height:1.4; color:var(--text-2); opacity:1;
+    -webkit-line-clamp:var(--orbit-lines); line-clamp:var(--orbit-lines);
+  }
+  .page:not(.classic) .mr-meta { font-size:11.5px; color:var(--text-2); opacity:.85; white-space:nowrap; }
+  .page:not(.classic) .author { overflow:hidden; text-overflow:ellipsis; }
+  .page:not(.classic) :is(.row,.mr-item):is(:hover,.active) {
+    background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--accent) 14%,transparent),transparent);
+    color:var(--accent);
+  }
+
   .page {
     position: relative;
     display: flex;
@@ -4746,24 +5228,80 @@
     gap: 6px;
     position: relative;
   }
-  /* 会滑动的绿色底片：位置和宽度由当前按钮决定，切换分类时左右移动。 */
-  .cats-thumb {
-    position: absolute;
-    top: 2px;
-    bottom: 2px;
-    left: 0;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--yb-green) 24%, transparent);
-    border: 1px solid color-mix(in srgb, var(--yb-green) 40%, transparent);
-    pointer-events: none;
-    opacity: 0;
+
+  .search-row { display: contents; }
+  .destination { display:flex; align-items:center; gap:10px; min-width:0; font-size:13px; }
+  .destination > span { white-space:nowrap; color:var(--text-2); }
+  .destination > :global(div) { width:clamp(128px,17vw,240px); min-width:0; }
+  .classic { gap:10px; }
+  .classic .cats { position:relative; isolation:isolate; flex-wrap:nowrap; overflow-x:auto; flex:none; gap:3px; }
+  .classic .cats .cat { white-space:nowrap; padding:6px 12px; }
+  .cat.on { background:color-mix(in srgb,var(--yb-green) 23%,transparent); }
+  .classic .cats::before {
+    content:""; position:absolute; pointer-events:none; z-index:-1;
+    left:0; top:var(--tab-y); height:var(--tab-height); width:var(--tab-width);
+    transform:translateX(var(--tab-x)); border-radius:999px;
+    background:color-mix(in srgb,var(--yb-green) 23%,transparent);
+    transition:transform var(--ui-enter) var(--ui-ease),width var(--ui-enter) var(--ui-ease);
   }
-  .cats-thumb.ready {
-    opacity: 1;
-    transition:
-      transform 0.2s cubic-bezier(0.2, 0.7, 0.3, 1),
-      width 0.2s cubic-bezier(0.2, 0.7, 0.3, 1);
+  .classic .cats .cat.on { background:transparent; }
+  .classic .cat,.classic .mr-item { transition:background-color var(--ui-fast),color var(--ui-fast); }
+  @keyframes result-in {
+    from { opacity:0; transform:translateY(5px); }
   }
+  .classic .resources .filters:not(.collapsed),
+  .classic .mr-list:not(.skeleton) li:nth-child(-n+6) {
+    animation:result-in var(--ui-enter) var(--ui-ease) backwards;
+  }
+  .classic .mr-list:not(.skeleton) li:nth-child(n+3):nth-child(-n+6) { animation-delay:calc(var(--ui-fast) * .25); }
+  .classic .resources:not(.three,.preview) { grid-template-columns:minmax(0,1fr) !important; }
+  .classic .resources:not(.three):not(.reading) > .detail, .classic .resources:not(.three,.preview).reading > .list { display:none; }
+  .page .resources .detail.overview { gap:0; min-width:0; }
+  .page:not(.classic) .resources .detail.overview { padding:0; }
+  .classic .resources.preview .overview { padding:16px clamp(12px,2vw,32px); }
+  .classic .resources.preview .filters { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .classic .resources.preview .search-row { flex-wrap:wrap; }
+  .classic .resources.preview .search { min-width:100px; }
+  .classic .resources.preview .mr-item::after { display:none; }
+  .classic .resources.preview .mr-item.active { background:color-mix(in srgb,var(--accent) 14%,transparent); box-shadow:inset 3px 0 var(--accent); }
+  .classic .resources .tools { padding:14px; gap:10px; }
+  .classic .search-row { display:flex; gap:8px; }
+  .search { flex:1; }
+  .classic .filters { grid-template-columns:repeat(4,minmax(0,1fr)); }
+  .classic .resources .mr-item { align-items:center; gap:14px; padding:13px 16px; }
+  .classic .resources .mr-text { flex:1; display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:4px 10px; }
+  .classic .resources .mr-head { min-width:0; font-size:15px; }
+  .classic .resources .mr-source { margin-left:6px; }
+  .classic .resources .mr-meta { opacity:.74; }
+  .classic .resources .mr-item:hover { background:var(--surface-hover); }
+  .classic .resources .mr-list li + li { border-top:1px solid var(--border); }
+  .classic .resources .mr-desc,.classic .resources .mr-meta { grid-column:1/-1; }
+  .classic .resources .mr-support { max-width:240px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .classic .resources .mr-item::after { content:"查看版本  ›"; color:var(--accent); white-space:nowrap; font-size:13px; }
+  .classic .resources .list > p { margin:8px 16px; }
+  .classic .resources .rail-warn,.empty-search { display:flex; gap:12px; align-items:center; margin:12px; }
+  .back-results { align-self:flex-start; }
+  .classic .resources.three { position:relative; grid-template-rows:minmax(0,1fr) auto; gap:12px; }
+  .three .divider { position:absolute; top:0; bottom:57px; width:12px; right:calc(var(--right) - 6px); touch-action:none; cursor:col-resize; padding:0; }
+  .three .divider.left { left:calc(var(--left) - 6px); }
+  .three .divider::before { content:""; display:block; margin:auto; width:3px; height:38px; border-radius:4px; background:var(--border-strong); }
+  .three .divider:is(:hover,:focus-visible)::before { background:var(--accent); }
+  .classic .resources.three .filters { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .classic .resources.three .filters.collapsed { display:none; }
+  .classic .resources.three .tools { padding:9px; }
+  .classic .resources.three .search-row { gap:5px; }
+  .classic .resources.three .search { padding:8px; font-size:13px; }
+  .classic .resources.three .btn { padding:7px 9px; font-size:13px; }
+  .classic .resources.three .mr-item { padding:10px; gap:9px; }
+  .classic .resources.three .mr-item.active { background:color-mix(in srgb,var(--accent) 16%,transparent); box-shadow:inset 3px 0 var(--accent); }
+  .classic .resources.three .mr-item::after { display:none; }
+  .classic .resources.three .mr-text { display:flex; align-items:stretch; }
+  .classic .resources.three .mr-head { font-size:14px; }
+  .classic .resources.three .mr-desc { -webkit-line-clamp:1; line-clamp:1; }
+  .classic .resources.three .mr-meta { flex-wrap:wrap; gap:3px; }
+  .classic .resources.three .mr-source { margin:0; }
+  .classic .resources.three .rail-warn { flex-wrap:wrap; }
+
   .cat {
     padding: 5px 14px;
     border-radius: 999px;
@@ -4779,7 +5317,6 @@
     color: var(--text);
   }
   .cat.on {
-    background: transparent;
     border-color: transparent;
     color: var(--text);
   }
@@ -5396,8 +5933,21 @@
     padding: 12px;
     border-bottom: 1px solid var(--border);
   }
-  input,
-  input:focus,
+  input:not([type]) {
+    min-width: 0;
+    padding: 10px 14px;
+    background: rgba(0, 0, 0, .23);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    font: inherit;
+    color: var(--text);
+  }
+  input:not([type]):focus {
+    outline: 1px solid var(--accent);
+  }
+  input:not([type])::placeholder {
+    color: var(--text-3);
+  }
   .chips {
     display: flex;
     flex-wrap: wrap;
@@ -6161,7 +6711,12 @@
     z-index: 60;
   }
   .dep-modal {
+    border:1px solid var(--border-strong);
+    box-shadow:0 12px 40px #08132326;
     width: min(460px, 86vw);
+    max-height:62vh;
+    overflow-y:auto;
+    overflow-wrap:anywhere;
     padding: 18px 20px;
     border-radius: 14px;
     background: var(--panel-solid, #23262d);
@@ -6171,6 +6726,14 @@
     margin: 0 0 6px;
     font-size: 15px;
   }
+  .page:not(.classic) .overview .dep-backdrop {
+    background:rgb(15 25 41 / 18%);
+    backdrop-filter:blur(5px);
+    clip-path:circle(calc(var(--diameter) * .5) at center);
+  }
+  .page:not(.classic) .dep-modal { width:calc(var(--diameter) * .69); max-height:calc(var(--diameter) * .62); }
+  .dep-modal .dep-state { color:var(--text-2); }
+  .dep-modal .dep-name { padding:0; overflow-wrap:anywhere; }
   .dep-modal p {
     margin: 0 0 10px;
     font-size: 13px;
@@ -6181,8 +6744,11 @@
     padding-left: 18px;
     font-size: 13px;
   }
+  .dep-modal-list li { display:flex; gap:10px; justify-content:space-between; }
+  .dep-modal-list .dep-state { flex:none; }
   .dep-modal-actions {
     display: flex;
+    flex-wrap:wrap;
     gap: 8px;
     justify-content: flex-end;
   }

@@ -5,8 +5,8 @@
 //! （PCL 也用它给下载加速），界面层不需要知道差别。
 
 use std::{
-    sync::{Mutex, OnceLock},
-    time::{Duration, Instant},
+    sync::OnceLock,
+    time::Duration,
 };
 
 use reqwest::blocking::Client;
@@ -43,122 +43,70 @@ fn key() -> &'static str {
     })
 }
 
-fn client() -> Result<&'static Client> {
-    static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            crate::proxy::apply(Client::builder())
+fn client() -> Result<crate::proxy::Pool> {
+    static CACHE: crate::proxy::Cache = crate::proxy::Cache::new();
+    CACHE
+        .get(|| {
+            Client::builder()
                 .user_agent(crate::user_agent())
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(40))
-                .build()
-                .ok()
         })
-        .as_ref()
-        .ok_or_else(|| CoreError::InvalidInput("无法创建 HTTP 客户端".into()))
+        .map_err(|e| CoreError::InvalidInput(format!("CurseForge 客户端创建失败：{e}")))
 }
 
-/// 官方被拒后先走镜像一段时间；过了这段时间再试官方（新 key 有几分钟生效延迟，
-/// 不能因为一次 403 就一直挂在镜像上）。
-const MIRROR_TTL: Duration = Duration::from_secs(600);
-
-fn preferred_mirror() -> bool {
-    static HIT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-    let slot = HIT.get_or_init(|| Mutex::new(None));
-    let guard = match slot.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    match *guard {
-        Some(at) => at.elapsed() < MIRROR_TTL,
-        None => false,
-    }
-}
-
-fn remember_mirror() {
-    static HIT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-    let slot = HIT.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some(Instant::now());
-    }
-}
-
-fn clear_mirror() {
-    static HIT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-    let slot = HIT.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = slot.lock() {
-        *guard = None;
-    }
-}
-
-/// 依次尝试官方（带 key）与镜像，返回第一个成功的结果。
 fn get(path: &str) -> Result<Value> {
     call(path, None)
 }
 
-/// `POST` 版本：整合包里常常有上百个文件，逐个 `GET` 既慢又容易吃到限流。
+// 此模块中的 POST 只按 ID 或指纹批量查询，不执行安装或写入。
 fn post(path: &str, body: &Value) -> Result<Value> {
     call(path, Some(body))
 }
 
 fn call(path: &str, body: Option<&Value>) -> Result<Value> {
-    let official_ok = !key().is_empty();
-    let order: Vec<&'static str> = if !official_ok {
-        vec![MIRROR]
-    } else if preferred_mirror() {
-        vec![MIRROR, API]
-    } else {
-        vec![API, MIRROR]
-    };
-    let mut last: Option<CoreError> = None;
-    for base in order {
-        if base == API && !official_ok {
-            continue;
-        }
+    let pool = client()?;
+    let request = |base: &str| {
         let url = format!("{base}{path}");
-        let mut request = match body {
-            Some(body) => client()?
-                .post(&url)
-                .header("content-type", "application/json")
-                .body(body.to_string()),
-            None => client()?.get(&url),
-        };
-        if base == API {
-            request = request.header("x-api-key", key());
+        match body {
+            Some(data) => pool.post(url).json(data),
+            None => pool.get(url),
         }
-        let response = match request.send() {
-            Ok(response) => response,
-            Err(error) => {
-                last = Some(CoreError::InvalidInput(format!(
-                    "CurseForge 请求失败：{error}"
-                )));
-                continue;
+    };
+    let run = || -> Result<(&'static str, reqwest::blocking::Response)> {
+        let mirror = request(MIRROR);
+        if key().is_empty() {
+            if crate::download::strategy() == crate::download::DownloadStrategy::OfficialOnly {
+                return Err(CoreError::InvalidInput(
+                    "CurseForge 官方接口未配置密钥，请允许使用镜像".into(),
+                ));
             }
-        };
-        if !response.status().is_success() {
-            // 官方明确拒绝（key 刚建好还没生效、或被临时限流）时先改用镜像，
-            // 十分钟后再回头试官方。
-            if base == API {
-                remember_mirror();
-            }
-            last = Some(CoreError::InvalidInput(format!(
-                "CurseForge 返回 {}：{url}",
-                response.status()
-            )));
-            continue;
+            pool.first(vec![mirror]).map(|(_, r)| (MIRROR, r))
+        } else {
+            pool.sources(request(API).header("x-api-key", key()), mirror)
+                .map(|(i, r)| (if i == 0 { API } else { MIRROR }, r))
         }
-        let body = response.text().map_err(|error| {
-            CoreError::InvalidInput(format!("CurseForge 响应读取失败：{error}"))
-        })?;
-        let value: Value = serde_json::from_str(&body).map_err(|error| {
-            CoreError::InvalidInput(format!("CurseForge 响应解析失败：{error}"))
-        })?;
-        if base == API {
-            clear_mirror();
+        .map_err(|e| CoreError::InvalidInput(format!("CurseForge 请求失败：{e}")))
+    };
+    // 网关建立连接失败时重新选路一次。502–504 已由搜索页重试。
+    let (base, response) = match run()? {
+        (_, r) if matches!(r.status().as_u16(), 520..=524) => {
+            drop(r);
+            std::thread::sleep(Duration::from_millis(500));
+            run()?
         }
-        return Ok(value);
+        result => result,
+    };
+    if !response.status().is_success() {
+        return Err(CoreError::InvalidInput(format!(
+            "CurseForge 返回 {}：{base}{path}",
+            response.status()
+        )));
     }
-    Err(last.unwrap_or_else(|| CoreError::InvalidInput("CurseForge 没有可用的接口".into())))
+    response
+        .json()
+        .map_err(|e| CoreError::InvalidInput(format!("CurseForge 响应读取失败：{e}")))
 }
 
 /// 取项目的 logo：优先缩略图。CurseForge 的 WebP logo 常常没有生成缩略图
@@ -505,12 +453,16 @@ fn version_from(value: &Value) -> MrVersion {
             .cloned()
             .unwrap_or_default()
             .iter()
-            .filter(|item| number(item, "relationType") == 3)
+            .filter(|item| matches!(number(item, "relationType"), 2 | 3 | 5))
             .map(|item| MrDependency {
                 version_id: None,
                 project_id: Some(number(item, "modId").to_string()),
                 file_name: None,
-                dependency_type: "required".to_owned(),
+                dependency_type: match number(item, "relationType") {
+                    2 => "optional",
+                    5 => "incompatible",
+                    _ => "required",
+                }.to_owned(),
             })
             .collect(),
     }

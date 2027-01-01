@@ -66,6 +66,17 @@
     ...(view?.servers ?? []).map((server) => ({ id: server.url, label: server.name }))
   ]);
 
+  import { orbit, menu, lastSection } from "$lib/orbit.svelte";
+  const savedSource = lastSection("accounts");
+  let restoredSource = false;
+  $effect(() => {
+    if (view && !restoredSource) {
+      restoredSource = true;
+      if (savedSource && sources.some(item => item.id===savedSource)) filter = savedSource;
+    }
+    return menu(sources,filter,id => filter=id,"accounts");
+  });
+
   function countOf(id: Filter) {
     const players = view?.players ?? [];
     if (id === "all") return players.length;
@@ -113,6 +124,7 @@
 
   function readLayout(): Layout {
     try {
+      if (orbit.enabled) return localStorage.getItem("ybumcl.orbit.accounts.layout") === "grid" ? "grid" : "list";
       return localStorage.getItem("ybumcl.accounts.layout") === "list" ? "list" : "grid";
     } catch {
       return "grid";
@@ -126,7 +138,7 @@
     layoutDir = next === "list" ? 1 : -1;
     layout = next;
     try {
-      localStorage.setItem("ybumcl.accounts.layout", next);
+      localStorage.setItem(orbit.enabled ? "ybumcl.orbit.accounts.layout" : "ybumcl.accounts.layout", next);
     } catch {
       /* 隐私模式下写不进去，不影响使用 */
     }
@@ -711,16 +723,22 @@
 
 <svelte:window onclick={() => (menuFor = null)} onpointerup={dragEnd} onpointercancel={dragEnd} />
 
-<section class="page">
+<section class="page" class:round={orbit.enabled}>
   <header class="head">
     <BackButton />
     <div class="head-text">
       <h1>账户</h1>
     </div>
+    {#if orbit.enabled}<button class="btn" onclick={() => { serverOpen = true; serverUrl = ""; }}>＋ 添加认证服务器</button>{/if}
   </header>
 
-  <div class="layout">
-    <aside class="rail">
+  {#if orbit.enabled && view}
+    {@const current = view.players.find(player => player.id === view?.current)}
+    <p class="current-account" title={current?.name}>{current ? "当前账户 · " + current.name : "尚未选择账户"}</p>
+  {/if}
+
+  <div class="layout" style:grid-template-columns={orbit.enabled ? "minmax(0,1fr)" : undefined}>
+    {#if !orbit.enabled}<aside class="rail">
       <p class="rail-title">来源</p>
       {#each sources as source (source.id)}
         <button
@@ -735,9 +753,10 @@
       <button class="src add-src" onclick={() => { serverOpen = true; serverUrl = ""; }}>
         + 添加认证服务器
       </button>
-    </aside>
+    </aside>{/if}
 
     <section class="panel">
+      {#if !orbit.enabled || visible.length || !["all","offline","microsoft"].includes(filter)}
       <div class="toolbar">
         <Segmented bind:value={layout} ariaLabel="排列方式" options={[{ value: "grid", label: "网格" }, { value: "list", label: "列表" }]} onchange={(next) => writeLayout(next as Layout)}>
           {#snippet icon(kind)}
@@ -760,14 +779,21 @@
         {#if filter !== "all" && filter !== "offline" && filter !== "microsoft"}
           <button class="btn ghost small" onclick={removeServer}>移除这个服务器</button>
         {/if}
-        <button class="btn primary add" onclick={() => (addOpen = true)}>+ 添加角色</button>
+        {#if !orbit.enabled || visible.length}<button class="btn primary add" onclick={() => (addOpen = true)}>+ 添加角色</button>{/if}
       </div>
 
+      {/if}
       {#if !loaded}
         <p class="dim pad">读取中…</p>
       {:else if visible.length === 0}
         <div class="empty">
-          <p class="dim">还没有账户。</p>
+          {#if orbit.enabled}
+            <svg class="avatar" aria-hidden="true" viewBox="0 0 80 80" stroke="currentColor" fill="none" stroke-width="2">
+              <circle cx="40" cy="40" r="38" opacity=".22" stroke-dasharray="2 4"/>
+              <circle cx="40" cy="31" r="11"/><path d="M20 58Q20 45 40 45T60 58"/>
+            </svg>
+          {/if}
+          <p class="dim">{orbit.enabled && filter!=="all" ? "这个来源下还没有账户" : "还没有账户。"}</p>
           <button class="btn primary" onclick={() => (addOpen = true)}>+ 添加角色</button>
         </div>
       {:else}
@@ -796,7 +822,13 @@
               >
                 <span class="grip" aria-hidden="true"></span>
               </button>
-              <button class="pick" onclick={() => select(account)} aria-pressed={view?.current === account.id}>
+              <button class="pick" onclick={event => {
+                if (orbit.enabled && layout==="list") {
+                  const smooth=document.documentElement.dataset.fx==="dynamic" && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+                  event.currentTarget.parentElement?.scrollIntoView({block:"center",behavior:smooth?"smooth":"instant"});
+                }
+                void select(account);
+              }} aria-pressed={view?.current === account.id}>
                 {#if layout === "grid"}
                   <span class="stage">
                     <SkinModel
@@ -808,7 +840,7 @@
                     />
                   </span>
                 {:else if account.skin}
-                  <HeadAvatar skin={account.skin} size={34} fallback={account.name} />
+                  <HeadAvatar skin={account.skin} size={orbit.enabled ? 50 : 34} fallback={account.name} />
                 {:else if account.avatar}
                   <img class="face" src={account.avatar} alt="" />
                 {:else}
@@ -819,7 +851,7 @@
                   <span class="sub">{sourceName(account)}</span>
                 </span>
                 {#if view?.current === account.id}
-                  <span class="now">当前</span>
+                  <span class="now">{orbit.enabled && layout==="list" ? "✓ 当前角色" : "当前"}</span>
                 {/if}
               </button>
               <button
@@ -829,6 +861,7 @@
                 onclick={(event) => {
                   event.stopPropagation();
                   menuFor = menuFor === account.id ? null : account.id;
+                  if (orbit.enabled && menuFor) event.currentTarget.parentElement?.scrollIntoView({block:"center"});
                 }}
               >
                 …
@@ -1095,6 +1128,43 @@
 />
 
 <style>
+  .current-account {
+    text-align:center; color:var(--text-dim); font-size:var(--orbit-body);
+    white-space:nowrap; text-overflow:ellipsis; overflow:hidden; margin:-6px 8% 0;
+  }
+  .round.page { height:100%; gap:var(--orbit-gap); }
+  .round .layout,.round .panel { min-height:0; border:none; background:none; }
+  .round .head { justify-content:flex-end; }
+  .round .toolbar { flex-wrap:wrap; padding:6px 0 10px; }
+  .round .cards { padding:var(--orbit-pad) 2px; gap:var(--orbit-gap); }
+  .round .toolbar { order:1; border:0; padding:6px 8% 0; justify-content:center; }
+  .round .toolbar .add { color:var(--accent); background:none; font-size:15px; }
+  .round .cards.list {
+    position:relative; container-type:size; gap:0; scrollbar-width:none;
+    align-content:safe center; overscroll-behavior:contain; padding:0;
+  }
+  .round .cards.list .card {
+    height:calc(50px + 2 * var(--orbit-pad)); background:none; border:none;
+  }
+  .round .cards.list .card.active {
+    box-shadow:none;
+    background:radial-gradient(ellipse,color-mix(in srgb,var(--accent) 15%,transparent),transparent 72%);
+  }
+  .round .cards.list .card:not(:hover,:focus-within) :is(.handle,.more) { opacity:.28; }
+  .round .cards.list .pick { justify-content:center; padding:0 17%; height:100%; }
+  .round .cards.list .name { font-size:calc(var(--orbit-title) + 6px); line-height:1.12; }
+  .round .cards.list .sub { font-size:var(--orbit-body); }
+  .round .cards.list .face { width:50px; height:50px; flex:none; font-size:25px; }
+  .round .cards.list .now { color:var(--accent); background:none; padding:0; margin:0; flex:none; }
+  .round .cards.list .card:is(:hover,:focus-within) .name { color:var(--accent); }
+  .round .cards .card:has(.menu) { z-index:25; }
+  .round .cards.list .menu { top:50%; transform:translateY(-50%); }
+  .round .cards.list .card:first-child:not(:only-child) .menu { top:0; transform:none; }
+  .round .cards.list .card:last-child:not(:only-child) .menu { top:auto; bottom:0; transform:none; }
+  .round .empty { padding:0 0 42px; }
+  .round .empty .btn { padding:10px 28px; }
+  .avatar { width:80px; color:var(--accent); }
+
   .page {
     display: flex;
     flex-direction: column;
@@ -1399,6 +1469,7 @@
     height: 200px;
     border-radius: 12px;
     display: grid;
+    grid-template: minmax(0,1fr) / minmax(0,1fr);
     place-items: center;
     background: radial-gradient(circle at 50% 35%, rgba(120, 220, 160, 0.12), transparent 70%),
       var(--tint-1);

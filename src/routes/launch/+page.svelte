@@ -22,7 +22,8 @@
   let running = $state(true);
   let exitCode = $state<number | null>(null);
   let pid = $state<number | null>(null);
-  let stick = $state(true);
+  import { orbit } from "$lib/orbit.svelte";
+  let stick = $state(!orbit.enabled);
   /// 正在看的那一次启动。同一实例可以开多份，日志靠它分开。
   let runId = $state<number>(0);
   /// 这个实例的所有启动（含已结束的），用来切换。
@@ -163,7 +164,7 @@
         </div>
       {/if}
     </div>
-    <span class="state" class:on={running}>{statusText()}</span>
+    <span class="state" class:on={running} title={statusText()}>{statusText()}</span>
   </header>
 
   {#if crash}
@@ -211,6 +212,9 @@
 </div>
 
 <style>
+  :global(.orbit) .launch { backdrop-filter:none; }
+  :global(.orbit) .launch :is(.bar,.meta,.crash) { flex-wrap:wrap; gap:6px; padding:4px; }
+
   .crash {
     display: flex;
     gap: 16px;
@@ -266,6 +270,8 @@
   }
 
   .launch {
+    flex: 1;
+    min-width: 0;
     height: 100%;
     display: flex;
     flex-direction: column;

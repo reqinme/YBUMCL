@@ -1,0 +1,193 @@
+/* 共用游戏设置的行高与左右边距。只改变独立设置项，保留原来的控件和键盘操作。 */
+.app.orbit .main {
+  --orbit-row-height: calc(32px + 2 * var(--orbit-pad));
+}
+.app.orbit .main .orbit-field {
+  display:flex;
+  flex-direction:row;
+  align-items:center;
+  justify-content:space-between;
+  grid-column:1 / -1;
+  gap:9px;
+  min-width:0;
+  min-height:var(--orbit-row-height);
+  margin:0;
+  padding:0 3%;
+  border-bottom:1px solid var(--border);
+  color:var(--text);
+  font-size:var(--orbit-title);
+  font-weight:600;
+}
+.app.orbit .main .orbit-field > span:first-of-type {
+  min-width:0;
+  margin-right:auto;
+  color:var(--text);
+  font:inherit;
+  overflow-wrap:anywhere;
+}
+.app.orbit .main .orbit-field > :is(input:not([type=checkbox]),.dropdown) {
+  width:51%;
+  min-width:0;
+  font-weight:400;
+  text-align:right;
+}
+.app.orbit .main .orbit-field > input[type=number] { width:30%; }
+.app.orbit .main .orbit-field :is(input:not([type=checkbox]),.trigger) {
+  background:transparent;
+  border-color:transparent;
+  box-shadow:none;
+}
+.app.orbit .main .orbit-field .trigger .value { flex:1; text-align:right; }
+.app.orbit .main .orbit-field :is(.trigger:hover,.trigger:focus-visible,input:not([type=checkbox]):focus) {
+  background:var(--surface);
+  border-color:var(--rim);
+}
+.app.orbit .main .orbit-field > input[type=checkbox] {
+  order:1;
+  flex:none;
+  appearance:none;
+  width:34px;
+  height:18px;
+  margin:0 0 0 auto;
+  padding:2px;
+  border-radius:999px;
+  border:1px solid var(--tint-4);
+  background:var(--tint-2);
+  cursor:pointer;
+}
+.app.orbit .main .orbit-field > input[type=checkbox]::before {
+  content:"";
+  display:block;
+  width:12px;
+  height:12px;
+  background:var(--text-2);
+  border-radius:50%;
+}
+.app.orbit .main .orbit-field > input:checked { background:var(--accent); }
+.app.orbit .main .orbit-field > input:checked::before { translate:16px 0; background:var(--on-accent); }
+.app.orbit .main .orbit-field > input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+
+/* 分组内只让单行随圆弧缩放，说明文字、组合按钮和多行编辑器留在安全宽度内。 */
+.app.orbit .settings-cards .block > :is(.theme-row,.source,.glass-head,.custom,label:not(.orbit-field),.theme-choice) {
+  min-height:var(--orbit-row-height);
+  padding-inline:3%;
+  border-bottom:1px solid var(--border);
+  font-size:var(--orbit-title);
+  font-weight:600;
+}
+.app.orbit .shell .cards :is(.panel-head,.hero,.empty),
+.app.orbit .route :is(.mods-head,.strip,.mem,.slider,.field:has(textarea)),
+.app.orbit .main :is(.pkg-foot,.fav-bar,.fav-batch,.fav-split .tools,.pkg-split .tools) {
+  max-width:var(--orbit-safe-width,100%);
+  margin-inline:auto;
+  overflow-wrap:anywhere;
+}
+.app.orbit .settings-cards .block > :is(.mode-picker,.theme-choice) { justify-content:space-between; }
+.app.orbit .settings-cards .block > p,
+.app.orbit .shell .cards :is(.total,.group-label),
+.app.orbit .route .scard > p {
+  max-width:calc(var(--diameter) * .50);
+  margin-inline:auto;
+  text-align:center;
+  text-wrap:pretty;
+}
+.app.orbit .settings-cards .block > .mode-picker {
+  margin:0;
+  min-height:var(--orbit-row-height);
+  padding:4px 3%;
+  border-top:0;
+  border-bottom:1px solid var(--border);
+}
+.app.orbit .settings-cards .block > .mode-picker > span {
+  display:block;
+  flex:1 0 auto;
+  color:var(--text);
+  font-size:var(--orbit-title);
+  font-weight:600;
+}
+.app.orbit .settings-cards .block > .mode-picker > button { flex:0 1 25%; }
+.app.orbit .route > .cards {
+  overflow-y:auto;
+  min-height:0;
+  gap:var(--orbit-gap);
+}
+.app.orbit .route .scard { flex:none; background:none; border:0; padding:0; }
+.app.orbit .route .scard h3,
+.app.orbit .route > .panel > h2,
+.app.orbit .route .fill .group > h3,
+.app.orbit .shell .cards .panel > h2 { text-align:center; color:var(--text-2); margin:var(--orbit-gap) 0; }
+.app.orbit .route > .panel > h2 { font-size:var(--orbit-title); }
+.app.orbit .route > .panel:has(> h2) > .row {
+  justify-content:center;
+  max-width:calc(var(--diameter) * .50);
+}
+.app.orbit .route .scard .grid { gap:0; }
+.app.orbit .route .scard .field:has(textarea) { width:100%; padding-block:var(--orbit-pad); }
+.app.orbit .route :is(.radios,.stats) { display:flex; flex-direction:column; gap:0; }
+.app.orbit .route .radio {
+  justify-content:space-between;
+  font-size:var(--orbit-title);
+  font-weight:600;
+  color:var(--text);
+}
+.app.orbit .route .radio input { order:1; accent-color:var(--accent); }
+.app.orbit .route .stat div { flex:1; flex-direction:row; justify-content:space-between; gap:8px; }
+.app.orbit .route .opt { justify-content:space-between; margin:0; }
+.app.orbit .route .opt .chips { justify-content:flex-end; }
+.app.orbit .view .details .card { padding:0; }
+.app.orbit .view .details dl { grid-template-columns:minmax(0,1fr); gap:0; }
+.app.orbit .view .details dl > div {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--orbit-gap);
+  min-height:var(--orbit-row-height);
+  padding:0 3%;
+  border-bottom:1px solid var(--border);
+}
+.app.orbit .view .details dd { font-size:var(--orbit-body); overflow-wrap:anywhere; }
+.app.orbit .main .filter-row:has(> .orbit-field) { display:grid; grid-template-columns:minmax(0,1fr); gap:0; }
+.app.orbit .main .game-split label.orbit-field { flex-wrap:wrap; }
+.app.orbit .main .game-split label.orbit-field .hint { flex-basis:100%; }
+.app.orbit .main .game-split .loader-row .picker-row { min-width:0; justify-content:flex-end; }
+.app.orbit .main .game-split .loader-row .label { flex:none; }
+.app.orbit .main :is(.game-split,.resources).reading > .detail > :is(
+  .comp-head,.comp-actions,.detail-head,.actions,.field:not(.orbit-field),p
+),
+.app.orbit .view .details .card > :not(dl),
+.app.orbit .route > .panel > :is(.row,.head,.diag,.mods-head),
+.app.orbit .route .fill :is(.row-buttons,.ver-head,.foot,.chips,.head) {
+  width:min(100%,var(--orbit-safe-width,100%));
+  margin-inline:auto;
+}
+.app.orbit .main :is(.resources,.game-split) .back-results { margin-inline:10%; }
+.app.orbit .main .resources .filter-card { border:0; background:none; padding:0; }
+.app.orbit .main .resources .detail > .group-card { background:none; border:0; }
+.app.orbit .main .resources .detail > .group-card > .group-head {
+  min-height:var(--orbit-row-height);
+  padding-inline:3%;
+  border-bottom:1px solid var(--border);
+}
+
+.app.orbit .main :is(.task-list,.usage,.clean-list,.java-list,.cache-list,.site-grid,
+  .mod-list,.pack-list,.save-list,.files,.mr-versions,.view .scroll .cards):not(.dep-backdrop *) { gap:0; }
+.app.orbit .main .site-grid { grid-template-columns:minmax(0,1fr); }
+.app.orbit .main :is(.shell .rows > .row,.doc-row,.site-card,.credit,.legal,
+  .usage-row,.cache-row,.java-row,.clean-row,.scard .radio,.route .stat,.route .opt,
+  .mod-list > .mod-row,.pack-list > .pack-row,.save-list > .pack-row,.files > .file,
+  .view .instance,.folders > .folder,.mr-versions > li,.game-split .list li,.pkg-kinds li,
+  .fav-folders > li,.ver-list > li,.fill .cols label.row,.round .cards.list > [data-account]):not(.dep-backdrop *) {
+  min-height:var(--orbit-row-height);
+  padding-inline:3%;
+  border:0;
+  border-radius:0;
+  border-bottom:1px solid var(--border);
+}
+.app.orbit .main :is(.site-card,.legal,.credit,.mod-row,.pack-row,.file,.clean-row,.cache-row):not(:hover,.selected,.active,.picked) {
+  background:transparent;
+}
+.app.orbit .main :is(.row-name,.credit-name,.legal-name,.site-name,.usage-name,.clean-title,.java-ver,.cache-name,.opt-label,.stat div span,.view .details dt) {
+  font-size:var(--orbit-title);
+  color:var(--text);
+  font-weight:600;
+}

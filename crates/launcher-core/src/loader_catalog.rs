@@ -580,31 +580,23 @@ pub fn forge_recommended(game: &str, cancel: &CancellationToken) -> Option<Strin
 
 /// 官网在 Cloudflare 后面，慢的时候能挂上一分钟；界面默认值等不了那么久，给个硬上限。
 fn forge_recommended_uncached(game: &str, cancel: &CancellationToken) -> Option<String> {
-    for url in [BMCL_FORGE_PROMOS, FORGE_PROMOS] {
-        let Ok(client) = crate::proxy::apply(reqwest::blocking::Client::builder())
+    let client = crate::proxy::Pool::new(|| {
+        reqwest::blocking::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(3))
             .timeout(std::time::Duration::from_secs(5))
-            .build()
-        else {
-            continue;
-        };
-        let Ok(response) = client.get(url).send() else {
-            continue;
-        };
-        if !response.status().is_success() || cancel.is_cancelled() {
-            continue;
-        }
-        let Ok(bytes) = response.bytes() else {
-            continue;
-        };
-        let Some(value) = parse_json(&bytes) else {
-            continue;
-        };
-        let promos = &value["promos"];
-        for key in [format!("{game}-recommended"), format!("{game}-latest")] {
-            if let Some(version) = promos[key].as_str() {
-                return Some(version.to_owned());
-            }
+    })
+    .ok()?;
+    let (_, response) = client
+        .sources(client.get(FORGE_PROMOS), client.get(BMCL_FORGE_PROMOS))
+        .ok()?;
+    if !response.status().is_success() || cancel.is_cancelled() {
+        return None;
+    }
+    let value = parse_json(&response.bytes().ok()?)?;
+    let promos = &value["promos"];
+    for key in [format!("{game}-recommended"), format!("{game}-latest")] {
+        if let Some(version) = promos[key].as_str() {
+            return Some(version.to_owned());
         }
     }
     None
@@ -664,7 +656,11 @@ pub fn fetch(
         return Ok(hit);
     }
     let mut last = None;
-    for url in sources(filter, game) {
+    let mut candidates = sources(filter, game);
+    if filter != LoaderFilter::Cleanroom {
+        crate::download::order_catalogs(&mut candidates)?;
+    }
+    for url in candidates {
         match fetch_catalog_bytes(&url, cancel) {
             Ok(bytes) => {
                 let mut entries = parse(filter, game, &bytes);

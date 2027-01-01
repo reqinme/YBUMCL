@@ -1,7 +1,7 @@
 {
   "name": "ybumcl",
   "private": true,
-  "version": "0.2.7",
+  "version": "1.0.0",
   "description": "延边大学我的世界启动器 / Yanbian University Minecraft Launcher",
   "type": "module",
   "scripts": {
@@ -14,7 +14,7 @@
     "verify": "node scripts/verify.mjs",
     "tauri": "tauri",
     "desktop": "tauri dev --config apps/desktop/src-tauri/tauri.conf.json",
-    "desktop:build": "tauri build --config apps/desktop/src-tauri/tauri.conf.json --no-bundle",
+    "desktop:build": "tauri build --config apps/desktop/src-tauri/tauri.conf.json --no-bundle && node scripts/publish-desktop.mjs",
     "test:core": "node scripts/test-core.mjs"
   },
   "license": "MIT",
@@ -23,14 +23,14 @@
     "@tauri-apps/plugin-dialog": "^2.8.4",
     "@tauri-apps/plugin-opener": "^2",
     "skinview3d": "^3.4.2",
-    "three": "^0.187.0"
+    "three": "0.156.1"
   },
   "devDependencies": {
     "@sveltejs/adapter-static": "^3.0.10",
     "@sveltejs/kit": "^2.65.1",
     "@sveltejs/vite-plugin-svelte": "^7.1.2",
     "@tauri-apps/cli": "^2",
-    "@types/three": "^0.187.0",
+    "@types/three": "0.156.0",
     "svelte": "^5.56.3",
     "svelte-check": "^4.6.0",
     "typescript": "~6.0.3",

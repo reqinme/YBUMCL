@@ -31,7 +31,7 @@
     border: 1px solid var(--tint-4);
     background: var(--tint-2);
     cursor: pointer;
-    transition: background 0.18s ease, border-color 0.18s ease;
+    transition: background var(--ui-fast), border-color var(--ui-fast);
   }
 
   .switch:focus-visible {
@@ -52,7 +52,7 @@
     height: 12px;
     border-radius: 50%;
     background: #e9f2ea;
-    transition: transform 0.18s ease;
+    transition: transform var(--ui-enter) var(--ui-spring);
   }
 
   .switch.on .knob {

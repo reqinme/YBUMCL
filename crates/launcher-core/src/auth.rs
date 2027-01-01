@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -510,22 +509,25 @@ pub enum Poll {
     Failed(String),
 }
 
-fn client() -> &'static reqwest::blocking::Client {
-    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        crate::proxy::apply(reqwest::blocking::Client::builder())
-            .timeout(Duration::from_secs(30))
-            .user_agent(crate::user_agent())
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new())
-    })
+use crate::proxy::SendVia;
+
+fn client() -> Result<crate::proxy::Pool, String> {
+    static CACHE: crate::proxy::Cache = crate::proxy::Cache::new();
+    CACHE
+        .get(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .user_agent(crate::user_agent())
+        })
+        .map_err(|e| e.to_string())
 }
 
 fn post_form(url: &str, form: &[(&str, &str)]) -> Result<(u16, String), String> {
-    let response = client()
+    let pool = client()?;
+    let response = pool
         .post(url)
         .form(form)
-        .send()
+        .private_via(&pool)
         .map_err(|error| format!("连不上微软登录服务：{error}"))?;
     let status = response.status().as_u16();
     let text = response.text().unwrap_or_default();
@@ -533,10 +535,11 @@ fn post_form(url: &str, form: &[(&str, &str)]) -> Result<(u16, String), String> 
 }
 
 fn post_json(url: &str, body: serde_json::Value) -> Result<(u16, String), String> {
-    let response = client()
+    let pool = client()?;
+    let response = pool
         .post(url)
         .json(&body)
-        .send()
+        .private_via(&pool)
         .map_err(|error| format!("连不上 Xbox Live：{error}"))?;
     let status = response.status().as_u16();
     let text = response.text().unwrap_or_default();
@@ -866,10 +869,11 @@ fn mc_login_error(status: u16, text: &str) -> String {
 
 /// 没有买过 Minecraft 的账号拿不到档案，早一点说清楚，别让用户对着错误码发呆。
 fn check_entitlement(mc_access: &str) -> Result<(), String> {
-    let response = client()
+    let pool = client()?;
+    let response = pool
         .get(format!("{MC_API}/entitlements/mcstore"))
         .bearer_auth(mc_access)
-        .send()
+        .private_via(&pool)
         .map_err(|error| format!("查不到这个账号有没有买过 Minecraft：{error}"))?;
     let status = response.status().as_u16();
     if status != 200 {
@@ -897,10 +901,11 @@ struct Profile {
 }
 
 fn minecraft_profile(mc_access: &str) -> Result<Profile, String> {
-    let response = client()
+    let pool = client()?;
+    let response = pool
         .get(format!("{MC_API}/minecraft/profile"))
         .bearer_auth(mc_access)
-        .send()
+        .private_via(&pool)
         .map_err(|error| format!("读不到 Minecraft 档案：{error}"))?;
     let status = response.status().as_u16();
     let text = response.text().unwrap_or_default();
@@ -956,9 +961,10 @@ fn minecraft_profile(mc_access: &str) -> Result<Profile, String> {
 
 /// 下载一张皮肤/披风图，返回 PNG 字节（统一重编码，省得前端分辨 gif/webp）。
 pub(crate) fn fetch_image(url: &str) -> Result<Vec<u8>, String> {
-    let bytes = client()
+    let pool = client()?;
+    let bytes = pool
         .get(url)
-        .send()
+        .private_via(&pool)
         .and_then(|response| response.bytes())
         .map_err(|error| format!("下载皮肤失败：{error}"))?;
     let image = image::load_from_memory(&bytes).map_err(|error| format!("皮肤文件看不懂：{error}"))?;
@@ -1023,9 +1029,10 @@ pub fn littleskin_skin(name: &str) -> Result<(String, String), String> {
         return Err("先填 LittleSkin 的用户名。".into());
     }
     let url = format!("https://littleskin.cn/csl/{}.json", escape(name));
-    let text = client()
+    let pool = client()?;
+    let text = pool
         .get(&url)
-        .send()
+        .private_via(&pool)
         .and_then(|response| response.text())
         .map_err(|error| format!("查不到这个皮肤：{error}"))?;
     let value: serde_json::Value =

@@ -29,6 +29,7 @@ export type TaskOutput = {
 };
 
 export type Task = {
+  retryable?: boolean;
   id: number;
   title: string;
   detail: string;
@@ -112,6 +113,7 @@ function finishBatchTick() {
   if (batchTimer) clearTimeout(batchTimer);
   // 走满 100% 之后留一会儿再归零，让用户看见「跑完了」。
   batchTimer = setTimeout(() => {
+    if (batch.done < batch.total) return;
     batch.total = 0;
     batch.done = 0;
   }, 900);
@@ -147,6 +149,11 @@ function pump() {
         // 暂停后后台还在收尾（旧任务被取消），错误回调可能比「已暂停」晚到：
         // 这时保持 paused，别把卡片改成「失败」。
         if (task.status === "paused") return;
+        if (task.retryable && String(error) === "下载已暂停") {
+          pauseTask(task.id, "已暂停");
+          setTaskResume(task.id, () => requeueTask(task.id));
+          return;
+        }
         task.status = "failed";
         const text = String(error);
         // 取消/暂停不是「失败」：卡片和胶囊都说人话，别把后台的英文错误抛给用户。
@@ -163,7 +170,7 @@ function pump() {
           task.finishedAt = Date.now();
           batch.done += 1;
           finishBatchTick();
-          jobs.delete(task.id);
+          if (!task.retryable || task.status === "done") forgetResume(task.id);
         }
         pump();
       });
@@ -236,7 +243,7 @@ export function setTaskProgress(
   speed?: number,
 ) {
   const task = find(id);
-  if (!task) return;
+  if (!task || task.status !== "running") return;
   task.received = received;
   task.total = total;
   task.percent = total && total > 0 ? Math.min(99, (received / total) * 100) : 0;
@@ -342,7 +349,23 @@ export function continueTask(id: number) {
   run();
 }
 
-/** 排进队列的任务（整合包这种）继续：把同一条 job 重新排队。 */
+/** 只重试登记过的文件下载，复用原始目标目录和文件信息。 */
+export function retryDownload(id: number) {
+  const task = find(id);
+  const job = jobs.get(id);
+  if (!task?.retryable || !job || task.status !== "failed") return;
+  task.status = "queued";
+  task.note = "";
+  task.finishedAt = null;
+  task.startedAt = Date.now();
+  task.received = task.percent = 0;
+  task.speed = null;
+  if (batchTimer) clearTimeout(batchTimer);
+  batch.total++;
+  queue.push(job);
+  pump();
+}
+
 export function requeueTask(id: number) {
   const task = find(id);
   const job = jobs.get(id);
@@ -376,6 +399,7 @@ export function activeCount(): number {
 export function clearFinished() {
   for (let index = tasks.length - 1; index >= 0; index -= 1) {
     if (tasks[index].status === "done" || tasks[index].status === "failed") {
+      forgetResume(tasks[index].id);
       tasks.splice(index, 1);
     }
   }

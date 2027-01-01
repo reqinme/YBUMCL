@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
+  import { motionEnabled } from "$lib/fx";
   import { goto } from "$app/navigation";
   import BackButton from "$lib/components/BackButton.svelte";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -21,6 +22,7 @@
     type Settings,
     type VersionView
   } from "$lib/api";
+  import { currentId, pickCurrent, setCurrentVersion } from "$lib/current-version.svelte";
   import { startVersion } from "$lib/launch";
   import { isLaunching } from "$lib/launch-pending.svelte";
   import LaunchFill from "$lib/components/LaunchFill.svelte";
@@ -67,6 +69,10 @@
   /// 实例自己的图标（`versions/<id>/icon.png` 或 PCL 设过的）；没有就按状态用内置方块图。
   let icons = $state<Record<string, string>>({});
 
+  let query = $state("");
+  let revision = 0;
+  let player = $state("");
+  const current = $derived(versions.find(v => v.id === currentId(activePath)));
   let channel = $state("all");
   let gamePick = $state("all");
   let loaderPick = $state("all");
@@ -81,6 +87,47 @@
   let dragIndex = $state<number | null>(null);
   let overIndex = $state<number | null>(null);
 
+  import { orbit, menu as orbitMenu, lastSection } from "$lib/orbit.svelte";
+  import { registerDetailBack } from "$lib/page-history.svelte";
+  let showFilters = $state(false);
+
+  let filterAnimations: Animation[] = [];
+  async function toggleFilters() {
+    // 只测量一次列表位移，两个面板同步移动，避免逐张卡片计算布局。
+    const panels = !orbit.enabled && motionEnabled()
+      ? splitRoot?.querySelectorAll<HTMLElement>(".main > .scroll, .main > .details")
+      : undefined;
+    const before = panels?.[0]?.getBoundingClientRect().top;
+    for (const animation of filterAnimations) animation.cancel();
+    filterAnimations = [];
+    showFilters = !showFilters;
+    runsOpen = false;
+    if (!panels?.length || before === undefined) return;
+    await tick();
+    const dy = before - panels[0].getBoundingClientRect().top;
+    if (!dy) return;
+    for (const panel of panels) {
+      filterAnimations.push(panel.animate([{ transform: `translateY(${dy}px)` }, { transform: "none" }],
+        { duration: 180, easing: "cubic-bezier(.2,.78,.22,1)" }));
+    }
+  }
+  const filterCount = $derived([channel, gamePick, loaderPick, categoryPick].filter(value => value !== "all").length);
+  let sectionId = $state(lastSection("versions") ?? "installed");
+  const showList = $derived(!orbit.enabled || sectionId === "installed");
+  $effect(() => {
+    if (!orbit.enabled) return;
+    registerDetailBack(() => {
+      if (sectionId!=="current") return false;
+      sectionId="installed";
+      return true;
+    });
+    return () => registerDetailBack(null);
+  });
+  $effect(() => orbitMenu([
+    {id:"installed",label:"已安装"},
+    {id:"current",label:"当前版本"},
+    {id:"folders",label:"游戏目录"}
+  ],sectionId, id=>sectionId=id,"versions"));
   const shownFolders = $derived(visibleFolders());
   const activePath = $derived(folderState.active);
   const foldersLoading = $derived(folderState.loading);
@@ -118,6 +165,7 @@
 
   const shown = $derived(
     byChannel.filter((version) => {
+      if (query.trim() && ![version.id,version.gameVersion,...version.loaders].join(" ").toLowerCase().includes(query.trim().toLowerCase())) return false;
       if (gamePick !== "all" && (version.gameVersion ?? version.id) !== gamePick) return false;
       if (loaderPick !== "all" && !version.loaders.includes(loaderPick)) return false;
       if (categoryPick === "starred") return isStarred(activePath, version.id);
@@ -184,7 +232,7 @@
     }
   }
 
-  async function loadIcons(list: VersionView[]): Promise<void> {
+  async function loadIcons(list: VersionView[], request: number): Promise<void> {
     const found: Record<string, string> = {};
     await Promise.all(
       list.map(async (version) => {
@@ -192,29 +240,36 @@
         if (url) found[version.id] = url;
       })
     );
-    icons = found;
+    if (request === revision) icons = found;
   }
 
   async function loadVersions(): Promise<void> {
+    const request = ++revision;
+    const path = activePath;
     loading = true;
     try {
       const [list, cats] = await Promise.all([api.listVersions(), api.listCategories()]);
+      if (path !== activePath || request !== revision) return;
       versions = list;
       categories = cats;
       absorbCategories(activePath, cats.tags);
       absorbOrder(activePath, cats.order);
-      void loadIcons(list);
+      pickCurrent(path, sortVersions(list, orderFor(path), id => isStarred(path,id)));
+      void loadIcons(list,request);
       if (!gameOptions.some((option) => option.value === gamePick)) gamePick = "all";
       if (!loaderOptions.some((option) => option.value === loaderPick)) loaderPick = "all";
     } catch (e) {
+      if (request !== revision) return;
+      versions = [];
       showError("读取版本列表失败", "版本清单没有读出来。", String(e));
     } finally {
-      loading = false;
+      if (request === revision) loading = false;
     }
   }
 
   async function boot(): Promise<void> {
     restoreFilters();
+    void api.listAccounts().then(a => player = a.players.find(p => p.id === a.current)?.name ?? "").catch(() => {});
     try {
       settings = await api.loadSettings();
       ratio = settings.versionsSplitRatio || 16;
@@ -230,9 +285,10 @@
   }
 
   async function pick(folder: GameFolder): Promise<void> {
-    if (folder.path === activePath) return;
+    if (folder.path === activePath || busy || loading) return;
     if (!(await selectFolder(folder.path))) return;
     categoryPick = "all";
+    query = "";
     await loadVersions();
   }
 
@@ -283,7 +339,7 @@
       await startVersion(version);
       await refreshRuns();
     } catch (e) {
-      showError("启动失败", "游戏没有起来，看日志里的最后几行。", String(e), "game");
+      showError("启动失败", "游戏没有起来，看日志里的最后几行。", String(e), "game", version ?? undefined);
     } finally {
       busy = "";
     }
@@ -502,6 +558,7 @@
   });
 
   onDestroy(() => {
+    revision++;
     if (runsTimer !== null) clearInterval(runsTimer);
     if (unlistenExit !== null) unlistenExit();
     if (unlistenVersions !== null) unlistenVersions();
@@ -524,17 +581,26 @@
 />
 
 <div class="view">
-  <header class="head">
+  <header class="head" class:expanded={orbit.enabled && showList && showFilters}>
     <BackButton />
     <h1>版本</h1>
+    {#if showList && !orbit.enabled}<span class="dim">{sorted.length} / {versions.length}</span>{/if}
     <span class="spacer"></span>
-    <button class="btn" onclick={refresh} disabled={foldersLoading || loading}>刷新</button>
-    <button class="btn primary" onclick={() => goto("/downloads")}>下载版本</button>
+    {#if showList}
+      <div class="search-tools">
+        {#if orbit.enabled}<span class="dim">{sorted.length} / {versions.length}</span>{/if}
+        <input class="search" type="search" aria-label="搜索版本" placeholder={orbit.enabled && showFilters ? "搜索版本" : "搜索名称、版本号或加载器"} bind:value={query} />
+        <button class="btn" class:filtered={filterCount > 0} aria-expanded={showFilters}
+          onclick={toggleFilters} title="筛选、排序与运行记录">
+          {showFilters ? "收起" : "筛选"}{filterCount ? " · " + filterCount : ""}{!showFilters && runs.length ? " · " + runs.length + " 运行中" : ""}
+        </button>
+      </div>
+    {/if}
+    <div class="head-actions">
+      <button class="btn" onclick={refresh} disabled={foldersLoading || loading}>刷新</button>
+      <button class="btn primary" onclick={() => goto("/downloads?category=minecraft")}>下载版本</button>
+    </div>
   </header>
-
-  {#if !foldersLoading}
-    <p class="dim">共 {versions.length} 个版本</p>
-  {/if}
 
 {#if foldersLoading}
   <p class="dim">正在读取文件夹…</p>
@@ -543,7 +609,7 @@
     <h2>还没有游戏文件夹</h2>
   </section>
 {:else}
-  <div class="split" bind:this={splitRoot} style="grid-template-columns: {ratio}% 6px minmax(0, 1fr)">
+  <div class="split" class:compact={orbit.enabled} class:foldersOnly={orbit.enabled && sectionId==="folders"} class:currentOnly={orbit.enabled && sectionId==="current"} bind:this={splitRoot} style="grid-template-columns: max(148px, {ratio}%) 8px minmax(0, 1fr)">
     <aside class="rail">
       <p class="rail-label">文件夹列表</p>
       <ul class="folders">
@@ -568,7 +634,7 @@
             {:else}
               <button
                 class="pick"
-                onclick={() => void pick(folder)}
+                onclick={() => { void pick(folder); if (orbit.enabled) sectionId="installed"; }}
                 oncontextmenu={(event) => openMenu(event, folder)}
                 title={folder.path}
               >
@@ -595,7 +661,7 @@
       </ul>
       <div class="add">
         <button class="entry" onclick={() => void added()}>
-          <span class="glyph">＋</span>添加已有文件夹
+          <span class="glyph">＋</span>添加文件夹
         </button>
         <button class="entry" onclick={() => void importPack()}>
           <span class="glyph">⟳</span>导入整合包
@@ -612,7 +678,7 @@
     ></div>
 
     <section class="main">
-      <div class="filters">
+      <div class="filters" class:folded={!showFilters}>
         <Dropdown
           label="版本"
           bind:value={channel}
@@ -652,7 +718,7 @@
               void refreshRecent();
             }}
           >
-            {runs.length === 0 ? "现在还没有实例运行" : `${runs.length} 个实例运行中`}
+            {runs.length === 0 ? "运行记录" : `${runs.length} 个运行中`}
           </button>
           {#if runsOpen}
             <div class="runs-pop" role="menu">
@@ -709,11 +775,38 @@
       {:else if shown.length === 0}
         <section class="panel">
           <h2>没有符合筛选的版本</h2>
+          <button class="btn" onclick={() => { query = ""; channel = gamePick = loaderPick = categoryPick = "all"; saveFilters(); }}>清除筛选</button>
         </section>
       {:else}
         <div class="cards">
           {#each sorted as version (version.id)}
+            <div class="instance" class:chosen={current?.id === version.id}>
+              <button class="select-instance" aria-pressed={current?.id === version.id} title={version.id}
+                onclick={() => setCurrentVersion(activePath,version.id)}>
+                <img class="icon" src={resolveIconUrl(icons[version.id] ?? version.icon ?? null, version.channel, version.loaders)} alt=""/>
+                <span class="info">
+                  <strong>{version.id}</strong>
+                  <small>{version.gameVersion || version.kind} · {version.loaders.join(" / ") || "原版"}{!version.supported ? " · 不可启动" : ""}</small>
+                </span>
+                {#if current?.id === version.id}<span class="selected-label">当前</span>{/if}
+              </button>
+              {#if orbit.enabled}
+                <button class="btn" onclick={()=>{setCurrentVersion(activePath,version.id);sectionId="current";}} aria-label={"查看详情 " + version.id}>详情</button>
+              {/if}
+              <button class="pin" class:pinned={isStarred(activePath,version.id)} title={isStarred(activePath,version.id) ? "取消置顶" : "置顶"}
+                onclick={() => toggleStar(activePath,version.id)}>{isStarred(activePath,version.id) ? "★" : "☆"}</button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+      </div>
+      <aside class="details" aria-label="当前版本详情">
+        {#if !loading && current}
+          {@const version = current}
+          {#key version.id}
             <article class="card" class:unsupported={!version.supported}>
+              <div class="detail-label">当前版本 {runs.some(run => run.versionId === version.id) ? " · 运行中" : ""}</div>
+              {#if !shown.includes(version)}<span class="filtered">当前版本未包含在筛选结果中</span>{/if}
               <div class="top">
                 <img
                   class="icon"
@@ -730,7 +823,7 @@
                       <span class="kind">{version.gameVersion}</span>
                     {/if}
                     <span class="loader-group">
-                      {#each loaderLabels(version.loadersDetail) as label}
+                      {#each loaderLabels(version.loadersDetail?.length ? version.loadersDetail : version.loaders.map(loader => ({loader}))) as label}
                         <span class="loaders">{label}</span>
                       {/each}
                     </span>
@@ -751,13 +844,14 @@
                 </button>
               </div>
               <dl>
-                <div><dt>玩家</dt><dd>{settings?.username || "—"}</dd></div>
+                <div><dt>玩家</dt><dd>{player || "未选择"}</dd></div>
                 <div>
                   <dt>内存</dt>
                   <dd>{version.maxMemoryMb || settings?.memoryMb || 4096} MB</dd>
                 </div>
                 <div><dt>环境</dt><dd>{version.isolated ? "独立目录" : "共享目录"}</dd></div>
               </dl>
+              <div class="location" title={version.gameDirectory}>{version.gameDirectory}</div>
               {#if version.categories.some((id) => id !== "starred")}
                 <p class="tags">
                   {#each version.categories.filter((id) => id !== "starred") as id (id)}
@@ -773,6 +867,7 @@
                 <p class="warn">{version.reason ?? "这个版本缺少必要文件，无法启动"}</p>
               {/if}
               <div class="actions">
+              <button class="btn" onclick={() => goto(`/versions/${encodeURIComponent(version.id)}?tab=mods`)}>模组管理</button>
               <div class="row">
                 <button
                   class="btn primary"
@@ -796,7 +891,7 @@
                 </button>
                 <button
                   class="btn danger"
-                  disabled={busy !== ""}
+                  disabled={busy !== "" || !shown.includes(version)}
                   onclick={(event) => {
                     pendingDeletePermanent = event.shiftKey;
                     pendingDelete = version;
@@ -807,10 +902,11 @@
               </div>
               </div>
             </article>
-          {/each}
-        </div>
-      {/if}
-      </div>
+          {/key}
+        {:else}
+          <p class="dim">{loading ? "正在读取…" : "暂无可管理的版本"}</p>
+        {/if}
+      </aside>
     </section>
   </div>
 {/if}
@@ -871,6 +967,8 @@
   .spacer {
     flex: 1;
   }
+  .split.compact { grid-template-columns: minmax(0,1fr) !important; }
+  .compact > .divider,.compact:not(.foldersOnly) > .rail,.foldersOnly > .main { display:none; }
   .split {
     flex: 1;
     display: grid;
@@ -1034,15 +1132,57 @@
     background: var(--yb-green-bright);
   }
   .main {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-    overflow: hidden;
-    gap: 12px;
+    display:grid;
+    grid-template-columns:minmax(0,1fr) clamp(246px,30vw,360px);
+    grid-template-rows:auto minmax(0,1fr);
+    min-width:0; min-height:0; gap:10px;
   }
-  /* 五个下拉一行排满：等分宽度，最窄 96px，再窄就让文字省略。 */
-  .filters {
+  .search { width:clamp(180px,25vw,330px); min-width:0; height:36px; padding:0 12px; border-radius:var(--radius-sm); background:var(--surface); border:1px solid var(--border); color:var(--text); font:inherit; font-size:13px; }
+  .search:focus { outline:1px solid var(--accent); }
+  .search::placeholder { color:var(--text-dim); }
+  .card .row .btn { justify-content:center; text-align:center; display:flex; align-items:center; }
+  .filtered { color:var(--warn-text); font-size:12px; }
+  .details { min-height:0; overflow:auto; border-radius:var(--radius-lg); background:var(--surface); border:1px solid var(--border); }
+  .compact .scroll { grid-row:2; scrollbar-width:none; container-type:size; }
+  .compact .folder .pick { padding-block:var(--orbit-pad); }
+  .compact .scroll .instance { min-height:calc(42px + 2 * var(--orbit-pad)); border:0; background:none; }
+  .compact .scroll .instance:is(.chosen,:hover) {
+    background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--accent) 12%,transparent),transparent);
+  }
+  .compact .scroll .chosen strong { color:var(--accent); }
+  .select-instance .info strong {
+    white-space:normal; overflow-wrap:anywhere; display:-webkit-box;
+    -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2; line-height:1.3;
+  }
+  .compact .select-instance .info strong { font-size:var(--orbit-title); }
+  .compact .select-instance { padding:var(--orbit-pad) 8px var(--orbit-pad) 4px; }
+  .compact .instance .btn { flex:none; }
+  .compact .select-instance .icon { width:42px; height:42px; }
+  .compact .details, .compact .rail { background:transparent; border:none; border-radius:0; }
+  .compact .main { grid-template-columns:minmax(0,1fr); }
+  .compact:not(.currentOnly) .details,.currentOnly .filters,.currentOnly .scroll { display:none; }
+  .main:has(.filters.folded) { row-gap:0; }
+  .filters.folded { display:none; }
+  .main .scroll, .main .details { grid-row:2; }
+  .currentOnly .main .details { grid-row:1/-1; }
+  .compact:not(.currentOnly) .filters:not(.folded) { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px; }
+  .compact .filters :global(.trigger) { padding:6px; }
+  .head-actions { display:contents; }
+  :global(.orbit) .view .head { gap:6px; padding-bottom:6px; }
+  .search-tools { display:flex; gap:8px; align-items:center; }
+  .search-tools button { white-space:nowrap; }
+  :global(.orbit) .view .search-tools { order:1; flex-basis:100%; }
+  :global(.orbit) .view .search { width:0; flex:1; height:32px; }
+  /* 小圆盘展开两行筛选时，收拢标题区，首项仍能落在圆心。 */
+  @media (max-height:740px) {
+    :global(.orbit) .view .head.expanded :is(.dim,.spacer) { display:none; }
+    :global(.orbit) .view .expanded .search-tools { order:0; flex:1; min-width:0; }
+  }
+  .details > p { text-align:center; margin-top:40px; }
+  .details .info strong,.details .warn { white-space:normal; overflow-wrap:anywhere; }
+  .detail-label,.selected-label { font-size:12px; color:var(--accent); flex:none; }
+  .location { font-size:12px; color:var(--text-dim); overflow-wrap:anywhere; }
+  .filters { grid-column:1/-1;
     display: flex;
     flex-wrap: nowrap;
     gap: 8px;
@@ -1052,7 +1192,7 @@
   }
   .filters :global(.dropdown) {
     flex: 1 1 0;
-    min-width: 96px;
+    min-width: 0;
   }
   /* 运行中实例：钉在筛选行最右，浮层往上盖住卡片。 */
   .running {
@@ -1146,26 +1286,26 @@
     overflow-x: hidden;
     padding-right: 4px;
   }
-  /* 卡片尺寸固定，宽度只决定排几列，不拉伸卡片。 */
-  .cards {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, 300px);
-    justify-content: start;
-    align-content: start;
-    gap: 14px;
+  .cards { display:flex; flex-direction:column; gap:6px; }
+  .instance,.select-instance { display:flex; align-items:center; min-width:0; }
+  .instance { border-radius:12px; border:1px solid var(--border); background:var(--surface); padding-right:6px; transition:background var(--ui-fast), border-color var(--ui-fast); }
+  .split:not(.compact) .instance .icon { transition: transform var(--ui-enter) var(--ui-spring); }
+  @media (prefers-reduced-motion: no-preference) {
+    :global(html:not([data-fx="static"])) .split:not(.compact) .chosen .icon { transform: scale(1.08); }
   }
+  .instance:hover { background:var(--surface-hover); }
+  .instance.chosen { border-color:color-mix(in srgb,var(--accent) 46%,transparent); background:color-mix(in srgb,var(--accent) 13%,transparent); }
+  .select-instance { flex:1; gap:10px; text-align:left; padding:12px 8px 12px 12px; color:var(--text); }
+  .select-instance .icon { width:34px; height:34px; }
+  .select-instance .info strong { font-size:14px; }
+  .select-instance small { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; color:var(--text-dim); font-size:12px; }
+  .pin { font-size:19px; color:var(--text-dim); padding:5px; }
+  .pin.pinned,.pin:hover { color:var(--warn-text); }
+  .compact .card { animation:none; }
+  @keyframes details-in { from { opacity:0; transform:translateX(8px); } }
   .card {
-    box-sizing: border-box;
-    width: 300px;
-    height: 264px;
-    overflow: hidden;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    border-radius: var(--radius-lg);
-    padding: 14px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
+    box-sizing:border-box; min-height:100%; padding:16px; display:flex; flex-direction:column; gap:16px;
+    animation:details-in var(--ui-enter) var(--ui-ease);
   }
   .card.unsupported {
     opacity: 0.72;

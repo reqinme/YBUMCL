@@ -1,5 +1,11 @@
 <script lang="ts">
   import { showError } from "$lib/dialogs.svelte";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
+  import OrbitAppearance from "$lib/components/OrbitAppearance.svelte";
+  import GlassSettings from "$lib/components/GlassSettings.svelte";
+  import { liquid, currentTheme, syncDesktopReady } from "$lib/liquid.svelte";
+  import { orbit } from "$lib/orbit.svelte";
+  import OrbitFieldIcon from "$lib/components/OrbitFieldIcon.svelte";
   import Dropdown from "$lib/components/Dropdown.svelte";
   import Switch from "$lib/components/Switch.svelte";
   /// 装了多套同版本 JDK 时，光看版本号分不清，补上发行目录名（Zulu / jdk-17.0.20 …）。
@@ -12,10 +18,10 @@
   import { onMount } from "svelte";
     import { cachedJava } from "$lib/detect";
   import { api, type JavaInstallation, type Settings } from "$lib/api";
-  import { notifySettingsSaved } from "$lib/settings-live.svelte";
+  import { notifySettingsSaved, playerPrefs } from "$lib/settings-live.svelte";
   import { speedTierOptions } from "$lib/speed";
   import { setBallColor } from "$lib/install-flight.svelte";
-  import { applyEffects, EFFECTS_OPTIONS } from "$lib/fx";
+  import { applyPageTransition, EFFECTS_OPTIONS, TRANSITION_OPTIONS } from "$lib/fx";
 
   /// 安装光球的预设配色，第一个就是主题绿。
   const ballPresets = [
@@ -35,14 +41,21 @@
   ] as const;
   type CategoryId = (typeof CATEGORIES)[number]["id"];
 
-  let view = $state<CategoryId>("game");
+  import { menu, initialSection } from "$lib/orbit.svelte";
+  let view = $state<CategoryId>(initialSection("settings", CATEGORIES, "game"));
+  $effect(() => menu(CATEGORIES,view,id => view=id,"settings"));
   let settings = $state<Settings | null>(null);
+  const stillPlayer = $derived((orbit.enabled ? orbit.appearance.effects : settings?.effects) === "static");
+  const themes = [{ id: "original", label: "原版主题" }, { id: "liquid", label: "液态玻璃" }] as const;
+  const theme = $derived(currentTheme(orbit.enabled));
   let javas = $state<JavaInstallation[]>([]);
   /// 自动保存：改完停手 400 ms 落盘，成功后不打扰，失败才弹错误。
   const SAVE_DELAY = 400;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let loaded = false;
   let saved = "";
+  let writing: string | null = null;
+  let pending: string | null = null;
 
   async function load() {
     try {
@@ -50,35 +63,59 @@
         api.loadSettings(),
         cachedJava().then((cached) => cached.value)
       ]);
-      setBallColor(settings?.installBallColor);
-      if (settings) applyEffects(settings.effects);
+      if (!orbit.enabled) { setBallColor(settings.installBallColor); liquid.classicEffects = settings.effects; }
     } catch (e) {
       showError("读取设置失败", "设置文件或者环境信息没有读出来。", String(e));
     }
   }
 
+  function serialize() {
+    return JSON.stringify({
+      ...settings, orbitAppearance: orbit.appearance, playerMotion: playerPrefs.motion,
+      classicTheme: liquid.classicTheme, orbitTheme: liquid.orbitTheme,
+      classicGlass: liquid.classicOptions, liquidGlass: liquid.options
+    });
+  }
+
   async function persist(payload: string) {
-    if (!settings) return;
+    // 只让一个写入在途，快速改回原值也要覆盖尚未完成的保存。
+    if (writing !== null) {
+      pending = payload === writing ? null : payload;
+      return;
+    }
+    if (payload === saved) return;
+    writing = payload;
     try {
-      settings = await api.saveSettings(settings);
+      const result = await api.saveSettings(JSON.parse(payload));
+      syncDesktopReady(result);
       saved = payload;
+      if (serialize() === payload) {
+        settings = result;
+        saved = serialize();
+      }
       notifySettingsSaved();
     } catch (e) {
       showError("保存设置失败", "设置没有写进配置文件。", String(e));
+    } finally {
+      writing = null;
+      const next = pending;
+      pending = null;
+      if (next !== null) void persist(next);
     }
   }
 
   /// 任何一项改了都会触发：停顿 400 ms 后写盘，连续输入只写最后一次。
   $effect(() => {
     if (!settings) return;
-    const payload = JSON.stringify(settings);
+    const payload = serialize();
     if (!loaded) {
       loaded = true;
       saved = payload;
       return;
     }
-    if (payload === saved) return;
     if (timer) clearTimeout(timer);
+    pending = null;
+    if (payload === (writing ?? saved)) return;
     timer = setTimeout(() => void persist(payload), SAVE_DELAY);
   });
 
@@ -86,40 +123,47 @@
   $effect(() => () => {
     if (timer) clearTimeout(timer);
     if (!settings || !loaded) return;
-    const payload = JSON.stringify(settings);
-    if (payload !== saved) void persist(payload);
+    const payload = serialize();
+    void persist(payload);
   });
 
   onMount(load);
   import BackButton from "$lib/components/BackButton.svelte";
 </script>
 
-<div class="page">
+<div class="page" class:round={orbit.enabled}>
   <header class="head">
     <BackButton />
-<h1>设置</h1>
+    <h1>{orbit.enabled ? CATEGORIES.find(item => item.id === view)?.title : ""}设置</h1>
+    {#if !orbit.enabled}<span class="dim save-note">更改自动保存</span>{/if}
   </header>
 
   {#if settings}
+  {#if orbit.enabled && view === "game"}
+    <p class="scope">全局默认值 · 实例单独设置优先</p>
+  {/if}
   <div class="layout">
-    <aside class="rail">
+    {#if !orbit.enabled}<aside class="rail">
       {#each CATEGORIES as category (category.id)}
         <button
           class="rail-item"
           class:active={view === category.id}
           onclick={() => (view = category.id)}>{category.title}</button>
       {/each}
-    </aside>
-    <div class="cards">
+    </aside>{/if}
+    <div class="cards settings-cards" class:game={view==="game"}>
       {#if view === "game"}
     <section class="panel block">
-      <h2>游戏</h2>
+      <h2>游戏默认值</h2>
+      {#if !orbit.enabled}<p class="scope">单独设置过的实例优先使用自己的配置。</p>{/if}
       <div class="grid">
-        <label>
+        <label class="orbit-field">
+          <OrbitFieldIcon name="cpu" />
           <span>默认内存 (MB)</span>
           <input type="number" min="512" max="32768" step="256" bind:value={settings.memoryMb} />
         </label>
-        <label>
+        <label class="orbit-field">
+          <OrbitFieldIcon name="java" />
           <span>默认 Java</span>
           <Dropdown
             bind:value={settings.javaPath}
@@ -130,11 +174,13 @@
             ]}
           />
         </label>
-        <label>
+        <label class="orbit-field">
+          <OrbitFieldIcon name="window" />
           <span>游戏窗口标题</span>
           <input type="text" placeholder="默认" maxlength="128" bind:value={settings.windowTitle} />
         </label>
-        <label>
+        <label class="orbit-field">
+          <OrbitFieldIcon name="eye" />
           <span>启动器可见性</span>
           <Dropdown
             bind:value={settings.launcherVisibility}
@@ -145,7 +191,8 @@
             ]}
           />
         </label>
-        <label>
+        <label class="orbit-field">
+          <OrbitFieldIcon name="pulse" />
           <span>进程优先级</span>
           <Dropdown
             bind:value={settings.processPriority}
@@ -160,7 +207,8 @@
             ]}
           />
         </label>
-        <label>
+        <label class="orbit-field">
+          <OrbitFieldIcon name="screen" />
           <span>窗口大小</span>
           <Dropdown
             bind:value={settings.windowSize}
@@ -173,7 +221,8 @@
             ]}
           />
         </label>
-        <label class="switch-row">
+        <label class="switch-row orbit-field">
+          <OrbitFieldIcon name="memory" />
           <span>启动游戏前进行内存优化</span>
           <Switch
             checked={settings?.memoryOptimize ?? false}
@@ -190,13 +239,14 @@
     <section class="panel block">
       <h2>下载</h2>
       <div class="grid">
-        <label>
+        <label class="orbit-field">
+          <OrbitFieldIcon name="download" />
           <span>下载源策略</span>
           <Dropdown
             bind:value={settings.downloadStrategy}
             label="下载源策略"
             options={[
-              { value: "sequential", label: "顺序换源（默认，最稳）" },
+              { value: "sequential", label: "测速优选（默认）" },
               { value: "race", label: "两者竞速（先到先用，请求最多）" },
               { value: "official-first", label: "官方源优先" },
               { value: "mirror-first", label: "镜像源优先" },
@@ -205,20 +255,23 @@
             ]}
           />
         </label>
-        <label>
+        <label class="orbit-field">
+          <OrbitFieldIcon name="network" />
           <span>代理</span>
           <Dropdown
             bind:value={settings.proxyMode}
             label="代理"
             options={[
-              { value: "system", label: "跟随系统" },
+              { value: "adaptive", label: "自适应（直连与系统代理）" },
+            { value: "system", label: "跟随系统" },
               { value: "direct", label: "直连" },
               { value: "manual", label: "手动" }
             ]}
           />
         </label>
         {#if settings.proxyMode === "manual"}
-          <label>
+          <label class="orbit-field">
+            <OrbitFieldIcon name="server" />
             <span>代理地址</span>
             <input
               type="text"
@@ -228,11 +281,13 @@
             />
           </label>
         {/if}
-        <label>
+        <label class="orbit-field">
+          <OrbitFieldIcon name="parallel" />
           <span>同时下载的文件数（1–256）</span>
           <input type="number" min="1" max="256" bind:value={settings.concurrentDownloads} />
         </label>
-        <label>
+        <label class="orbit-field">
+          <OrbitFieldIcon name="network" />
           <span>下载协议</span>
           <Dropdown
             value={settings.useHttp2 ? "h2" : "h1"}
@@ -246,7 +301,8 @@
             ]}
           />
         </label>
-        <label>
+        <label class="orbit-field">
+          <OrbitFieldIcon name="speed" />
           <span>速度限制</span>
           <Dropdown
             value={String(settings.downloadSpeed)}
@@ -258,7 +314,8 @@
           />
         </label>
       </div>
-      <label>
+      <label class="orbit-field">
+        <OrbitFieldIcon name="box" />
         <span>版本隔离</span>
         <Dropdown
           value={settings.isolationMode}
@@ -272,24 +329,28 @@
           ]}
         />
       </label>
-      <label class="row">
+      <label class="row orbit-field">
         <input type="checkbox" bind:checked={settings.reuseGameFolders} />
+        <OrbitFieldIcon name="folder" />
         <span>复用其它游戏目录里下过的资源</span>
       </label>
     </section>
     <section class="panel block">
       <h2>内容下载</h2>
       <div class="grid">
-        <label>
+        <label class="orbit-field">
+          <OrbitFieldIcon name="list" />
           <span>内容列表每页条数（10–50）</span>
           <input type="number" min="10" max="50" bind:value={settings.pageSize} />
         </label>
-        <label>
+        <label class="orbit-field">
+          <OrbitFieldIcon name="columns" />
           <span>内容页左栏宽度（25–65 %）</span>
           <input type="number" min="25" max="65" bind:value={settings.splitRatio} />
         </label>
       </div>
-      <label>
+      <label class="orbit-field">
+        <OrbitFieldIcon name="file" />
         <span>社区资源的文件名格式</span>
         <Dropdown
           value={String(settings.fileNameFormat)}
@@ -306,7 +367,8 @@
           ]}
         />
       </label>
-      <label>
+      <label class="orbit-field">
+        <OrbitFieldIcon name="list" />
         <span>实例模组列表的排版</span>
         <Dropdown
           value={String(settings.modNameLayout)}
@@ -320,7 +382,8 @@
           ]}
         />
       </label>
-      <label>
+      <label class="orbit-field">
+        <OrbitFieldIcon name="link" />
         <span>装模组时缺前置怎么办</span>
         <Dropdown
           value={String(settings.missingDepsMode)}
@@ -335,58 +398,156 @@
           ]}
         />
       </label>
-      <label class="row">
+      <label class="row orbit-field">
         <input type="checkbox" bind:checked={settings.askSaveLocation} />
+        <OrbitFieldIcon name="folder" />
         <span>下载时询问保存位置</span>
       </label>
-      <label class="row">
+      <label class="row orbit-field">
         <input type="checkbox" bind:checked={settings.compatWarning} />
+        <OrbitFieldIcon name="shield" />
         <span>下载的模组 / 资源包与实例版本不匹配时，给黄字提示（仍然允许下载）</span>
       </label>
-      <label class="row">
-        <input class="num" type="number" min="0" max="600" step="20" bind:value={settings.navSlideMs} />
-        <span>导航切换动画时长（毫秒，0 = 不滑动；默认 220）</span>
-      </label>
-      <label class="row">
+      <label class="row orbit-field">
         <input type="checkbox" bind:checked={settings.ignoreQuilt} />
+        <OrbitFieldIcon name="box" />
         <span>安装时忽略 Quilt（只支持 Quilt 的文件不显示；给 Fabric 也兼容的文件照常显示）</span>
       </label>
-      <label class="row">
+      <label class="row orbit-field">
         <input type="checkbox" bind:checked={settings.modpackInstall} />
+        <OrbitFieldIcon name="box" />
         <span>整合包下载后直接安装成实例</span>
       </label>
-      <label class="row">
+      <label class="row orbit-field">
         <input type="checkbox" bind:checked={settings.worldExtract} />
+        <OrbitFieldIcon name="download" />
         <span>世界包下载后自动解压到 saves</span>
       </label>
     </section>
       {/if}
       {#if view === "appearance"}
     <section class="panel block">
-      <h2>外观</h2>
-      <label class="row">
-        <input type="checkbox" bind:checked={settings.showSplash} />
-        <span>启动时播放开场动画（也可以点任意处跳过）</span>
-      </label>
-
-      <div class="grid">
-        <label>
+      <h2>{orbit.enabled ? "环形模式外观" : "经典模式外观"}</h2>
+      <div class="mode-picker">
+        <OrbitFieldIcon name="window" />
+        <span>界面模式</span>
+        {#each ["经典模式", "环形模式"] as label, index}
+          <button class="btn" class:primary={orbit.enabled === Boolean(index)}
+            aria-pressed={orbit.enabled === Boolean(index)}
+            onclick={() => {
+              const enabled = Boolean(index);
+              if (!settings || orbit.enabled === enabled) return;
+              void getCurrentWindow().setShadow(!enabled).catch(e => console.warn("切换窗口阴影失败", e));
+              settings.orbitMode = orbit.enabled = enabled;
+              if (!enabled) {
+                liquid.classicEffects = settings.effects;
+                setBallColor(settings.installBallColor);
+              }
+            }}>{label}</button>
+        {/each}
+      </div>
+      <div class="theme-choice" role="group" aria-label="外观主题">
+        <OrbitFieldIcon name="effects" />
+        <span>外观主题</span>
+        <div>
+          {#each themes as item}
+            <button aria-pressed={theme === item.id} onclick={() => {
+              if (orbit.enabled) liquid.orbitTheme = item.id;
+              else liquid.classicTheme = item.id;
+            }}>
+              <i class:crystal={item.id === "liquid"} aria-hidden="true"></i>
+              {item.label}
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8 3.4 3.4L13 5"/></svg>
+            </button>
+          {/each}
+        </div>
+      </div>
+      <div class="grid motion">
+        {#if orbit.enabled}
+          <div class="motion-choice orbit-field">
+            <OrbitFieldIcon name="zoom" />
+            <span>环形界面缩放</span>
+            <Dropdown label="环形界面缩放" value={String(orbit.appearance.scalePercent)}
+              options={[60,70,80,90,100,110,125,150].map(n => ({
+                value:String(n), label:n === 100 ? "100%（默认）" : n + "%"
+              }))}
+              onchange={value => orbit.appearance.scalePercent = Number(value)} />
+          </div>
+          <div class="motion-choice orbit-field">
+            <OrbitFieldIcon name="density" />
+            <span>内容密度</span>
+            <Dropdown label="内容密度" value={orbit.appearance.density}
+              options={[
+                { value:"comfortable", label:"舒适" },
+                { value:"standard", label:"标准" },
+                { value:"compact", label:"紧凑" }
+              ]}
+              onchange={value => orbit.appearance.density =
+                value === "comfortable" || value === "compact" ? value : "standard"} />
+          </div>
+        {/if}
+        <div class="motion-choice orbit-field">
+          <OrbitFieldIcon name="effects" />
           <span>界面效果</span>
           <Dropdown
-            value={settings.effects}
+            value={orbit.enabled ? orbit.appearance.effects : settings.effects}
             label="界面效果"
             options={EFFECTS_OPTIONS}
             onchange={(value) => {
               if (!settings) return;
-              settings.effects = value;
-              applyEffects(value);
+              if (orbit.enabled) orbit.appearance.effects = value;
+              else {
+                settings.effects = value;
+                liquid.classicEffects = value;
+              }
             }}
           />
-        </label>
+        </div>
+        <div class="motion-choice orbit-field">
+          <OrbitFieldIcon name="transition" />
+          <span>页面切换</span>
+          <Dropdown label="页面切换" options={TRANSITION_OPTIONS}
+            value={settings.pageTransition ?? "soft"}
+            disabled={(orbit.enabled ? orbit.appearance.effects : settings.effects) === "static"}
+            onchange={value => {
+              if (!settings) return;
+              settings.pageTransition = value;
+              applyPageTransition(value);
+            }} />
+        </div>
       </div>
-
+      <div class="mode-picker player-choice" role="group" aria-label="角色待机">
+        <OrbitFieldIcon name="pulse" />
+        <span>角色待机</span>
+        {#each ["gentle", "rich"] as mode}
+          <button class="btn" class:primary={playerPrefs.motion === mode}
+            aria-pressed={playerPrefs.motion === mode} disabled={stillPlayer}
+            onclick={()=>playerPrefs.motion = mode === "rich" ? "rich" : "gentle"}>
+            {mode === "rich" ? "丰富待机" : "轻微待机"}
+          </button>
+        {/each}
+      </div>
+      <p class="player-hint">{stillPlayer ? "静态模式下暂停角色动画。" : playerPrefs.motion === "rich"
+        ? "环形首页和账户预览中，角色会跟随指针，偶尔挥手、环顾和换重心。"
+        : "环形首页和账户预览中，角色会轻轻呼吸、摆臂，视线跟随指针。"}</p>
+      {#if theme === "liquid"}
+        <GlassSettings enabled={(orbit.enabled ? orbit.appearance.effects : settings.effects) === "dynamic"} />
+      {/if}
+      {#if orbit.enabled}
+        <OrbitAppearance bind:value={orbit.appearance} />
+      {:else}
+        <label class="row">
+          <input type="checkbox" bind:checked={settings.showSplash} />
+          <span>启动时播放开场动画（{settings.effects === "static" ? "静态模式下跳过" : settings.effects === "smooth" ? "精简版 · 0.8 秒" : "完整版 · 1.8 秒"}）</span>
+        </label>
+        <label class="row">
+          <input class="num" type="number" min="0" max="600" step="20" bind:value={settings.navSlideMs}
+            disabled={settings.effects === "static"} />
+          <span>导航选中块滑动时长（毫秒，0 为关闭）</span>
+        </label>
+      {/if}
     </section>
-
+    {#if !orbit.enabled}
     <section class="panel block">
       <h2>下载光球</h2>
       <div class="ball-pick">
@@ -422,10 +583,7 @@
         </div>
       </div>
     </section>
-
-
-
-
+    {/if}
       {/if}
     </div>
   </div>
@@ -433,6 +591,70 @@
 </div>
 
 <style>
+  .scope { font-size:13px; color:var(--text-dim); margin:-5px 0 18px; }
+  .motion { margin: 16px 0; }
+  .player-hint { color:var(--text-dim); font-size:12px; line-height:1.6; margin:6px 0; }
+  .player-choice { padding-top:12px; border-top:1px solid var(--border); }
+  .motion ~ .row + .row { margin-top:12px; }
+  .motion ~ .row { justify-content:space-between; }
+  .motion ~ .row input { order:1; }
+  .motion-choice { display:grid; gap:6px; min-width:0; }
+  .motion-choice > span { color:var(--text-2); font-size:13px; }
+  .round .scope { text-align:center; font-size:var(--orbit-body); margin:-7px 0 0; }
+  .save-note { margin-left:auto; font-size:13px; }
+  .page:not(.round) .game .grid { gap:18px; }
+  .page:not(.round) .game label span { color:var(--text); font-size:13px; }
+  .page:not(.round) .game .row { border-top:1px solid var(--border); padding-top:14px; }
+  .round .cards { padding:0; }
+  .round .block { padding:4px 0 var(--orbit-gap); flex:none; }
+  .round .grid { grid-template-columns:minmax(0,1fr); gap:0; }
+  .round.page,.round .cards { gap:var(--orbit-gap); }
+  .round .block:first-child > h2 { display:none; }
+  .round .game .block { padding:0; }
+  .round .mode-picker button { justify-content:center; }
+  .round .mode-picker { gap:9px; }
+  .round .motion { margin:0; }
+  .round .block h2 { text-align:center; }
+
+  .mode-picker {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .mode-picker span { margin-right: 6px; }
+  .theme-choice, .theme-choice div, .theme-choice button {
+    display:flex; align-items:center; gap:10px;
+  }
+  .theme-choice { flex-wrap:wrap; gap:8px 16px; margin-bottom:16px; }
+  .theme-choice div { flex:1 1 248px; max-width:338px; gap:8px; }
+  .theme-choice button {
+    flex:1; justify-content:center; padding:9px 6px; font-size:14px; gap:7px;
+    color:var(--text-2); background:var(--surface); border-radius:14px;
+    border:1px solid var(--border-strong); transition:background var(--ui-fast);
+  }
+  .theme-choice button:hover { background:var(--surface-hover); }
+  .theme-choice button[aria-pressed=true] {
+    color:var(--accent); background:color-mix(in srgb,var(--accent) 12%,transparent);
+    border-color:color-mix(in srgb,var(--accent) 66%,transparent);
+  }
+  .theme-choice svg { width:15px; stroke:currentColor; fill:none; stroke-width:2; stroke-linecap:round; }
+  .theme-choice button[aria-pressed=false] svg { visibility:hidden; }
+  .theme-choice i {
+    width:25px; height:25px; border-radius:7px; background:
+      linear-gradient(var(--accent) 0 0) center 72% / 58% 20% no-repeat, var(--panel-solid);
+    box-shadow:inset 0 0 0 1px var(--border-strong);
+  }
+  .theme-choice i.crystal {
+    border-radius:50%; background:radial-gradient(ellipse at 32% 18%,#fff 1%,transparent 27%),
+      radial-gradient(ellipse at 70% 88%,var(--accent),transparent 48%),linear-gradient(135deg,#88bae9,#344660 66%,#c1efff);
+    box-shadow:inset 1px 1px 2px white,inset -1px -1px 1px #fffc,0 2px 4px #0003;
+  }
+  .round .theme-choice { margin:0; gap:9px; }
+  .round .theme-choice > span { margin-right:auto; }
+  .round .theme-choice > div { flex:0 1 51%; }
+  .round .theme-choice button { gap:4px; font-size:12px; }
+  :global(.orbit) .rail-item.active { background: #ffe45920; }
   .switch-row {
     display: flex;
     flex-direction: row;
@@ -643,6 +865,12 @@
     height: 16px;
     padding: 0;
     accent-color: var(--yb-green);
+    transition: transform var(--ui-enter) var(--ui-spring);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    :global(html:not([data-fx="static"])) input[type="checkbox"]:active {
+      transform: scale(.86);
+    }
   }
   input:focus {
     border-color: var(--border-strong);

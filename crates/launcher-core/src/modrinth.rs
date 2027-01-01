@@ -3,9 +3,10 @@
 //! 只用公开的 `/v2` 接口：搜索、项目版本列表、按文件直链下载。
 //! Modrinth 要求带 User-Agent，且并发有配额，所以这里用一个共享的阻塞客户端。
 
-use std::{collections::HashMap, fs, path::Path, sync::OnceLock, time::Duration};
+use std::{collections::HashMap, fs, path::Path, time::Duration};
 
 use reqwest::blocking::Client;
+use crate::proxy::SendVia;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -27,35 +28,16 @@ pub(crate) fn mirror_of(url: &str) -> Option<String> {
     None
 }
 
-/// 先官方、失败再镜像：镜像只是兜底，成功请求仍然算作者收益。
-fn with_mirror<T>(url: &str, once: impl Fn(&str) -> Result<T>) -> Result<T> {
-    match once(url) {
-        Ok(value) => Ok(value),
-        Err(primary) => match mirror_of(url) {
-            Some(mirror) => match once(&mirror) {
-                Ok(value) => Ok(value),
-                Err(backup) => Err(CoreError::InvalidInput(format!(
-                    "{primary}（镜像也没成功：{backup}）"
-                ))),
-            },
-            None => Err(primary),
-        },
-    }
-}
-
-fn client() -> Result<&'static Client> {
-    static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
+fn client() -> Result<crate::proxy::Pool> {
+    static CACHE: crate::proxy::Cache = crate::proxy::Cache::new();
+    CACHE
+        .get(|| {
             Client::builder()
                 .user_agent(crate::user_agent())
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(40))
-                .build()
-                .ok()
         })
-        .as_ref()
-        .ok_or_else(|| CoreError::InvalidInput("无法创建 HTTP 客户端".into()))
+        .map_err(|e| CoreError::InvalidInput(format!("Modrinth 客户端创建失败：{e}")))
 }
 
 /// 搜索、版本列表这类 GET 允许吃缓存：60 秒内直接用本地那份，
@@ -80,24 +62,40 @@ fn parse(url: &str, body: &str) -> Result<serde_json::Value> {
 }
 
 fn get_json(url: &str) -> Result<serde_json::Value> {
-    with_mirror(url, get_json_once)
-}
-
-fn get_json_once(url: &str) -> Result<serde_json::Value> {
-    if let Some(raw) = crate::httpcache::fresh(url, freshness(url)) {
-        if let Ok(text) = std::str::from_utf8(&raw) {
-            if let Ok(value) = parse(url, text) {
+    use crate::download::DownloadStrategy;
+    let mirror = mirror_of(url);
+    let strategy = crate::download::strategy();
+    let urls = [url, mirror.as_deref().unwrap_or(url)];
+    for (i, address) in urls.iter().enumerate() {
+        if (i == 0 && mirror.is_some() && strategy == DownloadStrategy::MirrorOnly)
+            || (i == 1 && (mirror.is_none() || strategy == DownloadStrategy::OfficialOnly))
+        {
+            continue;
+        }
+        if let Some(raw) = crate::httpcache::fresh(address, freshness(address)) {
+            if let Some(value) = std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|s| parse(address, s).ok())
+            {
                 return Ok(value);
             }
         }
     }
-    let mut request = client()?.get(url);
-    if let Some(tag) = crate::httpcache::etag(url) {
-        request = request.header("if-none-match", tag);
+    let pool = client()?;
+    let build = |address: &str| {
+        let mut request = pool.get(address);
+        if let Some(tag) = crate::httpcache::etag(address) {
+            request = request.header("if-none-match", tag);
+        }
+        request
+    };
+    let (index, response) = if let Some(m) = &mirror {
+        pool.sources(build(url), build(m))
+    } else {
+        pool.first(vec![build(url)])
     }
-    let response = request
-        .send()
-        .map_err(|error| CoreError::InvalidInput(format!("Modrinth 请求失败：{error}")))?;
+    .map_err(|error| CoreError::InvalidInput(format!("Modrinth 请求失败：{error}")))?;
+    let url = urls[index];
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
         if let Some(raw) = crate::httpcache::body(url) {
             if let Ok(text) = std::str::from_utf8(&raw) {
@@ -621,24 +619,6 @@ pub fn version_owner(version_id: &str) -> Option<(MrProject, String)> {
     Some((project, version_number))
 }
 
-/// 把文件下载到 `dir`，文件名沿用 Modrinth 给的（重名就覆盖），返回路径。
-fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
-    let response = client()?
-        .get(url)
-        .send()
-        .map_err(|error| CoreError::InvalidInput(format!("下载失败：{error}")))?;
-    if !response.status().is_success() {
-        return Err(CoreError::InvalidInput(format!(
-            "下载失败：服务器返回 {}",
-            response.status()
-        )));
-    }
-    let bytes = response
-        .bytes()
-        .map_err(|error| CoreError::InvalidInput(format!("读取下载内容失败：{error}")))?;
-    Ok(bytes.to_vec())
-}
-
 /// 项目简介的中文翻译（MCIM 的翻译库，PCL-CE 同款接口）。
 pub fn translation(source: &str, id: &str) -> Option<String> {
     let url = format!("https://mod.mcimirror.top/translate/{source}/{id}");
@@ -661,7 +641,8 @@ pub fn download(url: &str, dir: &Path, file_name: &str) -> Result<String> {
         safe
     };
     let target = dir.join(name);
-    let bytes = with_mirror(url, |address| fetch_bytes(address))?;
+    let bytes = crate::download::fetch_file_bytes(url, &crate::CancellationToken::default())
+        .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
     fs::write(&target, &bytes).map_err(|error| io_error(&target, error))?;
     Ok(target.to_string_lossy().into_owned())
 }
@@ -691,11 +672,12 @@ pub fn files_by_sha1(hashes: &[String]) -> Result<Vec<(String, String)>> {
     for chunk in hashes.chunks(1000) {
         let chunk_body = serde_json::json!({ "hashes": chunk, "algorithm": "sha1" });
         let _ = &body;
-        let response = client()?
+        let pool = client()?;
+        let response = pool
             .post("https://api.modrinth.com/v2/version_files")
             .header("content-type", "application/json")
             .body(chunk_body.to_string())
-            .send()
+            .via(&pool)
             .map_err(|error| CoreError::InvalidInput(format!("Modrinth 请求失败：{error}")))?;
         if !response.status().is_success() {
             return Err(CoreError::InvalidInput(format!(
@@ -746,11 +728,12 @@ pub fn lookup_sha1(hashes: &[String]) -> Result<Vec<MrFileHit>> {
     let mut out = Vec::new();
     for chunk in hashes.chunks(1000) {
         let body = serde_json::json!({ "hashes": chunk, "algorithm": "sha1" });
-        let response = client()?
+        let pool = client()?;
+        let response = pool
             .post("https://api.modrinth.com/v2/version_files")
             .header("content-type", "application/json")
             .body(body.to_string())
-            .send()
+            .via(&pool)
             .map_err(|error| CoreError::InvalidInput(format!("Modrinth 请求失败：{error}")))?;
         if !response.status().is_success() {
             return Err(CoreError::InvalidInput(format!(
@@ -916,11 +899,12 @@ pub fn update_version_files(
     for chunk in hashes.chunks(1000) {
         let mut chunk_body = body.clone();
         chunk_body["hashes"] = serde_json::json!(chunk);
-        let response = client()?
+        let pool = client()?;
+        let response = pool
             .post(format!("{API}/version_files/update"))
             .header("content-type", "application/json")
             .body(chunk_body.to_string())
-            .send()
+            .via(&pool)
             .map_err(|error| CoreError::InvalidInput(format!("Modrinth 请求失败：{error}")))?;
         if !response.status().is_success() {
             return Err(CoreError::InvalidInput(format!(

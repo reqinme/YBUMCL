@@ -9,6 +9,7 @@
 //! No Java runtime or authentication is installed.
 use crate::{inside, io_error, maven_path, rules_allow, safe_component, safe_relative, CoreError};
 use reqwest::{blocking::Client, redirect::Policy, Url};
+use crate::proxy::{Pool, SendVia};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
@@ -521,6 +522,7 @@ const CENTRAL_PREFIX: &str = "/maven2/";
 enum Route {
     Aliyun,
     Nexus,
+    Mcim,
     Bmclapi,
     Official,
 }
@@ -531,7 +533,7 @@ impl Route {
         match self {
             Route::Aliyun => 4_000_000.0,
             Route::Nexus => 3_000_000.0,
-            Route::Bmclapi => 1_500_000.0,
+            Route::Bmclapi | Route::Mcim => 1_500_000.0,
             Route::Official => 200_000.0,
         }
     }
@@ -651,7 +653,7 @@ const DEFAULT_READ_DEADLINE: Duration = Duration::from_secs(300);
 const RACE_WIDTH: usize = 3;
 
 /// 用一个很小的 Range 请求量这条路的实际速度，失败返回 None。
-fn measure(client: &Client, url: &Url) -> Option<f64> {
+fn measure(client: &Pool, url: &Url) -> Option<f64> {
     let started = Instant::now();
     let mut response = client
         .get(url.clone())
@@ -660,7 +662,7 @@ fn measure(client: &Client, url: &Url) -> Option<f64> {
             format!("bytes=0-{}", PROBE_BYTES - 1),
         )
         .timeout(Duration::from_secs(6))
-        .send()
+        .via(client)
         .ok()?
         .error_for_status()
         .ok()?;
@@ -719,7 +721,7 @@ trait Source {
 pub enum DownloadStrategy {
     /// 官方与镜像同时下，谁先到用谁；请求量是候选数的倍数，只在确认镜像更快时用。
     Race,
-    /// 顺序换源（默认）：按测速排名先试一条，失败或太慢才换下一条，每个文件只开一条连接。
+    /// 测速优选（默认）：比较首段后优先复用赢家，失败再换源。
     ///
     /// 竞速要同时打三条连接、再用首块 8 KiB 定胜负，弱网下一次判错就把整批文件
     /// 压在慢线上；顺序换源不会，代价是判错时多等一次失败（超时或慢速判定）。
@@ -804,9 +806,9 @@ pub fn strategy() -> DownloadStrategy {
 }
 
 struct Http {
-    client: Client,
+    client: Pool,
     /// 走 HTTP/1.1 的备用客户端：某些 Cloudflare 边缘在 h2 上握不上手。
-    h1: Client,
+    h1: Pool,
     strategy: DownloadStrategy,
     /// 本任务的限速桶：整批下载共用一份，任务之间互不影响。
     rate: Rate,
@@ -848,14 +850,14 @@ impl Http {
             }
             let sent = if flaky {
                 build(&self.h1)
-                    .send()
+                    .via(&self.h1)
                     .map_err(|e| DownloadError::Network(e.to_string()))
             } else {
-                match build(&self.client).send() {
+                match build(&self.client).via(&self.client) {
                     Ok(response) => Ok(response),
                     Err(error) => {
                         self.note_flaky(&host);
-                        build(&self.h1).send().map_err(|fallback| {
+                        build(&self.h1).via(&self.h1).map_err(|fallback| {
                             DownloadError::Network(format!(
                                 "{error}；改走 HTTP/1.1 仍失败：{fallback}"
                             ))
@@ -863,7 +865,8 @@ impl Http {
                     }
                 }
             };
-            let response = sent?;
+            let response=sent.inspect_err(|_|self.client.forget(target))?;
+            if response.status().is_server_error() {self.client.forget(target);}
             // BMCLAPI 短窗口限流 10 次，分段并发容易撞上 429；它给了 Retry-After，等够再来一次。
             if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 host_throttled(target.as_str());
@@ -920,8 +923,11 @@ impl Http {
 }
 
 /// 建一个 reqwest 客户端：TLS 版本、IPv4 优先、连接池这些参数所有链路共用。
-fn build_client(timeout: Option<Duration>, http1: bool) -> Result<Client> {
-    let mut builder = crate::proxy::apply(Client::builder())
+fn build_client(timeout: Option<Duration>, http1: bool) -> Result<Pool> {
+    Pool::new(|| client_builder(timeout, http1)).map_err(|e| DownloadError::Network(e.to_string()))
+}
+fn client_builder(timeout: Option<Duration>, http1: bool) -> reqwest::blocking::ClientBuilder {
+    let mut builder = Client::builder()
         .https_only(true)
         // 部分 Cloudflare 边缘（legacyfabric 那几家）在 TLS 1.3 上会握手卡死，
         // 降到 1.2 一切正常；1.2 是我们的全部下载源都支持的版本。
@@ -958,8 +964,6 @@ fn build_client(timeout: Option<Duration>, http1: bool) -> Result<Client> {
         builder = builder.timeout(timeout);
     }
     builder
-        .build()
-        .map_err(|e| DownloadError::Network(e.to_string()))
 }
 impl Http {
     fn request(
@@ -1057,7 +1061,7 @@ impl Http {
     /// 取文件总大小：先试 `Range: bytes=0-0` 读 `Content-Range` 的 `/total`，
     /// 服务器不认分段就退回 `Content-Length`；都拿不到就返回 None（不启用分块）。
     fn probe_size(&self, url: &str) -> Result<Option<u64>> {
-        let target = self.route(trusted_url(url)?);
+        let target = self.route(self.preferred_url(url)?);
         let response = self
             .get(&target, |client| {
                 client
@@ -1111,7 +1115,7 @@ impl Http {
                             .get(target.clone())
                             .header(reqwest::header::RANGE, "bytes=0-1")
                             .timeout(Duration::from_secs(6))
-                            .send()
+                            .via(&client)
                             .map(drop);
                     });
                 }
@@ -1177,7 +1181,7 @@ impl Http {
         let response = self
             .client
             .head(target)
-            .send()
+            .via(&self.client)
             .map_err(|e| DownloadError::Network(e.to_string()))?;
         Ok(response.url().host_str().map(|host| host.to_ascii_lowercase()))
     }
@@ -1234,6 +1238,12 @@ impl Http {
             probing.remove(key);
         }
     }
+    fn preferred_url(&self, url: &str) -> Result<Url> {
+        self.candidates(url)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| DownloadError::Network("没有可用下载源".into()))
+    }
     fn candidates(&self, url: &str) -> Result<Vec<Url>> {
         Ok(self
             .routed_candidates(url)?
@@ -1249,6 +1259,9 @@ impl Http {
             if !all.iter().any(|(_, candidate)| *candidate == mirror) {
                 all.push((Route::Bmclapi, mirror));
             }
+        }
+        if let Some(backup) = mirror_url(url).and_then(|m| trusted_url(&m).ok()) {
+            all.push((Route::Mcim, backup));
         }
         if all.len() == 1 {
             return Ok(all);
@@ -1272,34 +1285,10 @@ impl Http {
             DownloadStrategy::OfficialFirst => {
                 all.sort_by_key(|(route, _)| *route != Route::Official);
             }
-            // 顺序换源：按「测到的速度 → 先验」排序，只开一条连接。
-            //
-            // Mojang 自己的静态分发（资源、库、client/server jar）实测比镜像快一个数量级
-            // （官方 17.1 MB/s vs BMCLAPI 1.4 MB/s），而 `Route::prior` 里官方只有
-            // 200 KB/s ——那是给清单/小 json 用的经验值，对这几类地址是反的。这类地址
-            // 直接官方优先，只有官方失败/太慢才换镜像；maven 类（加载器库）仍按测速。
             DownloadStrategy::Sequential => {
-                let key = family(&original);
-                let speeds = self.speeds(key);
-                let official_first = matches!(
-                    original.host_str().unwrap_or_default(),
-                    "resources.download.minecraft.net"
-                        | "piston-data.mojang.com"
-                        | "piston-meta.mojang.com"
-                        | "libraries.minecraft.net"
-                        | "launchermeta.mojang.com"
-                        | "launcher.mojang.com"
-                );
-                let score = |route: Route| {
-                    if official_first {
-                        return if route == Route::Official { f64::MAX } else { 0.0 };
-                    }
-                    speeds
-                        .iter()
-                        .find(|(candidate, _)| *candidate == route)
-                        .map_or_else(|| route.prior(), |(_, speed)| *speed)
-                };
-                all.sort_by(|a, b| score(b.0).total_cmp(&score(a.0)));
+                let urls: Vec<_> = all.iter().map(|(_, url)| url.clone()).collect();
+                let first = self.client.prefer(&urls);
+                all.swap(0, first);
             }
             // 竞速：按测速结果排序，`race()` 会同时开这两条。
             DownloadStrategy::Race => {
@@ -1365,7 +1354,7 @@ impl Http {
                 if offset > 0 {
                     request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
                 }
-                let Ok(response) = request.send().and_then(|r| r.error_for_status()) else {
+                let Ok(response) = request.via(&client).and_then(|r| r.error_for_status()) else {
                     return;
                 };
                 let partial = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
@@ -1489,7 +1478,14 @@ impl Source for Http {
 fn fetch_json(source: &impl Source, url: &str, cancel: &CancellationToken) -> Result<Vec<u8>> {
     fetch_limited(source, url, cancel, JSON_LIMIT)
 }
-/// 拉一份加载器清单（小的 JSON / HTML），走官方源。
+pub(crate) fn order_catalogs(urls: &mut Vec<String>) -> Result<()> {
+    urls.retain(|url| trusted_url(url).is_ok());
+    shared_client()?.order(urls, strategy(), |u| {
+        host_of(u).as_deref() == Some(MIRROR_HOST)
+    });
+    Ok(())
+}
+/// 拉一份加载器清单（小的 JSON / HTML）。
 pub fn fetch_catalog_bytes(url: &str, cancel: &CancellationToken) -> Result<Vec<u8>> {
     let source = Http::new(strategy())?;
     fetch_limited(&source, url, cancel, JSON_LIMIT)
@@ -1564,7 +1560,8 @@ pub fn fetch_file_bytes(url: &str, cancel: &CancellationToken) -> Result<Vec<u8>
     let source = Http::streaming(strategy())?;
     // 先解析一次 302：BMCLAPI 的 `/maven/` 会把请求交给一台随机镜像，直链带签名；
     // 之后所有分段直接打这台镜像，不再每段都回 BMCLAPI，避免撞上它的 429 限流。
-    if let Ok((final_url, Some(total))) = source.resolve_mirror(url) {
+    let chosen = source.preferred_url(url)?;
+    if let Ok((final_url, Some(total))) = source.resolve_mirror(chosen.as_str()) {
         if total > 0 && total <= FILE_LIMIT && redirect_allowed(&final_url) {
             let chunks = plan_chunks(total);
             if chunks.len() >= 2 {
@@ -1597,7 +1594,8 @@ pub fn fetch_file_bytes_progress(
     let source = Http::streaming(strategy())?;
     received.store(0, Ordering::Relaxed);
     known.store(0, Ordering::Relaxed);
-    if let Ok((final_url, Some(total))) = source.resolve_mirror(url) {
+    let chosen = source.preferred_url(url)?;
+    if let Ok((final_url, Some(total))) = source.resolve_mirror(chosen.as_str()) {
         if total > 0 && total <= FILE_LIMIT && redirect_allowed(&final_url) {
             known.store(total, Ordering::Relaxed);
             let chunks = plan_chunks(total);
@@ -1657,12 +1655,7 @@ fn fetch_spread_at(
     (result.len() as u64 == total).then_some(result)
 }
 
-fn fetch_fast(
-    source: &impl Source,
-    url: &str,
-    cancel: &CancellationToken,
-    limit: u64,
-) -> Result<Vec<u8>> {
+fn fetch_fast(source: &Http, url: &str, cancel: &CancellationToken, limit: u64) -> Result<Vec<u8>> {
     const WINDOW: Duration = Duration::from_secs(15);
     const FLOOR: f64 = 40.0 * 1024.0;
     const ROUNDS: usize = 4;
@@ -1699,6 +1692,9 @@ fn fetch_fast(
             result.extend_from_slice(&chunk[..n]);
             let elapsed = started.elapsed();
             if elapsed >= WINDOW && (result.len() as f64) / elapsed.as_secs_f64() < FLOOR {
+                if let Ok(target) = source.preferred_url(url) {
+                    source.client.forget(&target);
+                }
                 last = DownloadError::Network(format!(
                     "镜像太慢（{:.0} KB/s），换一个重试",
                     (result.len() as f64 / 1024.0) / elapsed.as_secs_f64()
@@ -1714,14 +1710,11 @@ fn fetch_fast(
 ///
 /// 每张图各建一个 `Client` 的时候连接池等于没有：每张图都要重新 TCP + TLS 握手，
 /// 列表页一屏就够把首屏拖成好几秒。这里只建一次，之后所有图标共享连接池。
-static SHARED_CLIENT: OnceLock<Client> = OnceLock::new();
-
-fn shared_client() -> Result<Client> {
-    if let Some(client) = SHARED_CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let client = build_client(Some(Duration::from_secs(30)), false)?;
-    Ok(SHARED_CLIENT.get_or_init(|| client).clone())
+fn shared_client() -> Result<Pool> {
+    static CACHE: crate::proxy::Cache = crate::proxy::Cache::new();
+    CACHE
+        .get(|| client_builder(Some(Duration::from_secs(30)), false))
+        .map_err(|e| DownloadError::Network(e.to_string()))
 }
 
 /// 取一张网络图片（图标）。
@@ -1730,11 +1723,13 @@ fn shared_client() -> Result<Client> {
 pub fn fetch_icon_bytes(url: &str) -> Result<Vec<u8>> {
     const ICON_LIMIT: u64 = 8 * 1024 * 1024;
     let target = trusted_url(url)?;
-    let mut response = shared_client()?
-        .get(target)
-        .timeout(Duration::from_secs(20))
-        .send()
-        .map_err(|e| DownloadError::Network(e.to_string()))?;
+    let pool = shared_client()?;
+    let request = |address: Url| pool.get(address).timeout(Duration::from_secs(20));
+    let (_, mut response) = match mirror_url(url).and_then(|m| trusted_url(&m).ok()) {
+        Some(mirror) => pool.sources(request(target), request(mirror)),
+        None => pool.first(vec![request(target)]),
+    }
+    .map_err(|e| DownloadError::Network(e.to_string()))?;
     if !response.status().is_success() {
         return Err(DownloadError::Network(format!(
             "icon {url}: HTTP {}",
@@ -1764,7 +1759,7 @@ pub fn fetch_file_bytes_for_version(
 ) -> Result<Vec<u8>> {
     const FILE_LIMIT: u64 = 512 * 1024 * 1024;
     let source = Http::new(strategy())?.with_version(version);
-    // 大文件先试 Range 分块（每块官方/镜像竞速）；服务器不认 Range 就退回单流。
+    // 大文件先试 Range 分块；服务器不认 Range 就退回单流。
     if let Some(bytes) = fetch_chunked_bytes(&source, url, cancel, FILE_LIMIT)? {
         return Ok(bytes);
     }
@@ -2049,8 +2044,8 @@ pub fn fetch_files_to(
     } else {
         items
     };
-    // 先把几个主要 CDN 的连接预热出来（后台线程，不阻塞下面的 worker）。
-    {
+    // 固定源和测速模式不在选路前抢先请求首个地址。
+    if strategy == DownloadStrategy::Race {
         let seeds: Vec<String> = jobs
             .iter()
             .take(8)
@@ -2266,13 +2261,35 @@ fn fetch_job(
     // 而下载过程中字节只在一个赢家跑完才记账，进度条会一直停在 0。
     // 选路交给 Http::race 的预读竞速（8 KiB）与分段下载里的候选回退，PCL 也是单路 +
     // 多线程这一套。
-    let _ = strategy;
+    let mut urls = job.urls.clone();
+    if let Some(mirror) = urls.first().and_then(|url| mirror_url(url)) {
+        if !urls.contains(&mirror) {
+            urls.push(mirror)
+        }
+    }
+    urls.retain(|url| trusted_url(url).is_ok());
+    source.client.order(&mut urls, strategy, |url| {
+        matches!(
+            host_of(url).as_deref(),
+            Some("mod.mcimirror.top" | MIRROR_HOST)
+        )
+    });
     let mut last: Option<DownloadError> = None;
-    for url in &job.urls {
+    for url in &urls {
         if !health.usable(url) {
             continue;
         }
-        match download_to(url, &job.dest, job.size, cancel, source, bytes, budget, speed, || tick()) {
+        match download_to(
+            url,
+            &job.dest,
+            job.size,
+            cancel,
+            source,
+            bytes,
+            budget,
+            speed,
+            || tick(),
+        ) {
             Ok(()) => {
                 if let Some(expected) = job.sha1.as_deref() {
                     match file_sha1(&job.dest) {
@@ -2320,7 +2337,7 @@ fn download_to(
 ) -> Result<()> {
     // 一个文件至少占一个连接名额；256 个 worker 在这里排队，而不是一拥而上。
     let _permit = budget.acquire();
-    // 大文件先走 Range 分块（每块两条路竞速）；服务器不支持分段或失败就退回单流。
+    // 大文件先走 Range 分块；服务器不支持分段或失败就退回单流。
     // 整批速度已经到下限（PCL 的 Low）时不再分块：多开连接只是抢同一条带宽。
     if !source.saturated() {
         match fetch_chunked_to(url, dest, size, cancel, source, bytes, budget, speed, &tick) {
@@ -2787,7 +2804,7 @@ fn fetch_chunked_bytes(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let racers = candidates.len().min(CHUNK_RACERS);
+    let racers = if source.strategy==DownloadStrategy::Race {candidates.len().min(CHUNK_RACERS)}else{1};
     let winners: Vec<AtomicUsize> = (0..chunks.len())
         .map(|_| AtomicUsize::new(usize::MAX))
         .collect();
@@ -2869,7 +2886,7 @@ fn fetch_chunked_bytes_counted(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let racers = candidates.len().min(CHUNK_RACERS);
+    let racers = if source.strategy==DownloadStrategy::Race {candidates.len().min(CHUNK_RACERS)}else{1};
     let winners: Vec<AtomicUsize> = (0..chunks.len())
         .map(|_| AtomicUsize::new(usize::MAX))
         .collect();
@@ -3483,26 +3500,16 @@ pub fn list_fabric_loaders(
     {
         return Ok(hit);
     }
-    // 官方源在国外、BMCLAPI 在国内，两边拿的是同一份数据。
-    // 两个请求同时发，谁先成功用谁（PCL 的「下载源按优先级赛跑」思路）。
-    // 策略说「只走官方/官方优先」就把官方排前面，「镜像优先」就反过来；
-    // 两个请求仍然同时发，只是判定顺序不同。
     let official = format!("{FABRIC_META}/{game_version}");
     let mirrored = format!("{FABRIC_META_BMCLAPI}/{game_version}");
-    let urls = match strategy {
-        DownloadStrategy::OfficialOnly | DownloadStrategy::OfficialFirst => [official, mirrored],
-        _ => [mirrored, official],
-    };
-    let (tx, rx) = mpsc::channel();
-    for url in urls {
-        let tx = tx.clone();
-        thread::spawn(move || {
-            let _ = tx.send(fabric_catalog(&url));
-        });
-    }
-    drop(tx);
+    let mut urls = vec![official, mirrored];
+    let pool = shared_client()?;
+    pool.order(&mut urls, strategy, |url| {
+        url.starts_with(FABRIC_META_BMCLAPI)
+    });
     let mut last_error = None;
-    for result in rx {
+    for url in urls {
+        let result = fabric_catalog(&url);
         match result {
             Ok(loaders) => {
                 if let Ok(mut cache) = cache.lock() {

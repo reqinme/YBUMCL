@@ -504,8 +504,9 @@ export type Settings = {
   reuseGameFolders: boolean;
   /** 「安装光球」颜色（`#rrggbb`）：点安装后飞向下载圆环的那颗球。 */
   installBallColor: string;
-  /** 界面材质：`dynamic`（毛玻璃，默认）或 `static`（不透明面板，省 GPU）。 */
+  /** dynamic 精致，smooth 流畅，static 静态。 */
   effects: string;
+  pageTransition: string;
   /** 工具页里放进「便捷功能」的卡片 id。 */
   toolboxPins: string[];
   /** 启动游戏前做一次内存优化（清待机列表，需要管理员权限）。 */
@@ -518,13 +519,20 @@ export type Settings = {
   processPriority: "realtime" | "high" | "above" | "normal" | "below" | "idle";
   /** 窗口大小：default / 1280x720 / 1600x900 / 1920x1080 */
   windowSize: string;
-  proxyMode: "system" | "direct" | "manual";
+  proxyMode: "adaptive" | "system" | "direct" | "manual";
   proxyUrl: string;
   /** 下载协议：false = HTTP/1.1（默认），true = HTTP/2。 */
   useHttp2: boolean;
   /** 下载限速档位（0–42，PCL 同款）：42 不限速，每个任务单独一份额度。 */
   downloadSpeed: number;
   homeRailCollapsed: boolean;
+  orbitMode: boolean;
+  classicTheme: import("./liquid.svelte").AppearanceTheme;
+  orbitTheme: import("./liquid.svelte").AppearanceTheme;
+  classicGlass: import("./liquid.svelte").GlassOptions | null;
+  liquidGlass: import("./liquid.svelte").GlassOptions;
+  playerMotion: "gentle" | "rich";
+  orbitAppearance?: import("./orbit-theme").OrbitAppearance | null;
   /// 同时进行的下载任务数（1–8）。
   pageSize: number;
   splitRatio: number;
@@ -756,8 +764,6 @@ export const api = {
       { ids }
     ),
 
-  /// 界面心跳，主进程用它判断 WebView 是否卡死。
-  heartbeat: () => invoke<void>("heartbeat"),
   packLocalIcons: (
     gameDir: string,
     gameDirectory: string | null,
@@ -1184,8 +1190,12 @@ export const api = {
     slug?: string,
     title?: string,
     format?: number,
+    taskId?: number,
+    fileSize?: number,
   ) =>
     invoke<string>("modrinth_download", {
+      taskId,
+      fileSize,
       url,
       dir,
       fileName,

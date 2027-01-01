@@ -22,26 +22,22 @@ fn cache() -> &'static Mutex<HashMap<String, HashMap<String, String>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn client() -> Option<&'static reqwest::blocking::Client> {
-    static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            crate::proxy::apply(reqwest::blocking::Client::builder())
+fn get(url: &str, accept: Option<&str>) -> Option<String> {
+    use crate::proxy::SendVia;
+    static CACHE: crate::proxy::Cache = crate::proxy::Cache::new();
+    let pool = CACHE
+        .get(|| {
+            reqwest::blocking::Client::builder()
                 .user_agent(crate::user_agent())
                 .connect_timeout(Duration::from_secs(8))
                 .timeout(Duration::from_secs(30))
-                .build()
-                .ok()
         })
-        .as_ref()
-}
-
-fn get(url: &str, accept: Option<&str>) -> Option<String> {
-    let mut request = client()?.get(url);
+        .ok()?;
+    let mut request = pool.get(url);
     if let Some(accept) = accept {
         request = request.header(reqwest::header::ACCEPT, accept);
     }
-    let response = request.send().ok()?;
+    let response = request.via(&pool).ok()?;
     if !response.status().is_success() {
         return None;
     }

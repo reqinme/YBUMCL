@@ -782,21 +782,20 @@ fn save_pack_icon(url: &str, instance_dir: &Path) {
     {
         return;
     }
-    let Ok(client) = crate::proxy::apply(reqwest::blocking::Client::builder())
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-    else {
+    let Ok(client) = crate::proxy::Pool::new(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+    }) else {
         return;
     };
-    let Ok(response) = client.get(url).send() else {
-        return;
+    let reply = match download::mirror_url(url) {
+        Some(mirror) => client.sources(client.get(url), client.get(mirror)),
+        None => client.first(vec![client.get(url)]),
     };
-    if !response.status().is_success() {
-        return;
-    }
-    let Ok(bytes) = response.bytes() else {
-        return;
-    };
+    let Ok((_, response)) = reply else { return };
+    if !response.status().is_success() { return; }
+    let Ok(bytes) = response.bytes() else { return };
+
     let Some((mime, flat)) = crate::icons::inspect(&bytes) else {
         return;
     };

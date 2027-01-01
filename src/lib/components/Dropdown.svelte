@@ -323,13 +323,15 @@
     list-style: none;
     border-radius: 14px;
     border: 1px solid var(--line);
-    background: rgba(24, 30, 22, 0.78);
+    background: linear-gradient(135deg, var(--tint-2), transparent 50%), var(--orbit-menu, rgba(24, 30, 22, 0.88));
     box-shadow:
       0 18px 40px rgba(0, 0, 0, 0.42),
       inset 0 1px 0 var(--line);
-    backdrop-filter: var(--glass-22);
-    -webkit-backdrop-filter: var(--glass-22);
-    animation: menu-in 0.14s ease;
+    backdrop-filter: var(--glass-14-soft);
+    animation: menu-in var(--ui-fast) var(--ui-ease);
+  }
+  :global(html[data-fx="static"]) .menu {
+    background: var(--panel-solid);
   }
   .menu.up {
     top: auto;

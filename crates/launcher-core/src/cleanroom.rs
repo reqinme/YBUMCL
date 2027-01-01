@@ -249,14 +249,15 @@ fn fetch_font() -> std::result::Result<Vec<u8>, String> {
 }
 
 fn fetch_range(start: u64, end: u64) -> std::result::Result<Vec<u8>, String> {
-    let client = crate::proxy::apply(reqwest::blocking::Client::builder())
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|error| error.to_string())?;
+    use crate::proxy::SendVia;
+    let client = crate::proxy::Pool::new(|| {
+        reqwest::blocking::Client::builder().timeout(Duration::from_secs(120))
+    })
+    .map_err(|error| error.to_string())?;
     let response = client
         .get(FONT_URL)
         .header("Range", format!("bytes={start}-{end}"))
-        .send()
+        .via(&client)
         .map_err(|error| error.to_string())?;
     if !response.status().is_success() {
         return Err(format!("Cleanroom 字体下载返回 {}", response.status()));

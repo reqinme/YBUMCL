@@ -6,13 +6,14 @@
 </script>
 
 {#if value !== null}
-  <span class="launch-fill" style="width: {value}%" aria-hidden="true"></span>
+  <span class="launch-fill" style:transform={`scaleX(${value / 100})`} aria-hidden="true"></span>
 {/if}
 
 <style>
   .launch-fill {
     position: absolute;
-    inset: 0 auto 0 0;
+    inset: 0;
+    transform-origin: left;
     background: linear-gradient(
       90deg,
       var(--tint-2),
@@ -20,7 +21,7 @@
     );
     border-right: 2px solid var(--text-2);
     box-shadow: 0 0 12px var(--line-strong);
-    transition: width 0.3s ease-out;
+    transition: transform var(--ui-enter) ease-out;
     pointer-events: none;
   }
 </style>

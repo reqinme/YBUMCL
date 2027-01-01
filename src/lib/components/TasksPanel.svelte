@@ -3,10 +3,12 @@
     tasks,
     clearFinished,
     continueTask,
+    retryDownload,
     markStop,
     removeTask,
     type Task
   } from "$lib/tasks.svelte";
+  import { motionEnabled } from "$lib/fx";
   import { api } from "$lib/api";
   import { showError } from "$lib/dialogs.svelte";
   import { forgetScan } from "$lib/detect";
@@ -22,6 +24,23 @@
     done: "已完成",
     failed: "失败"
   };
+
+  // 文字始终显示最新数值，连续事件只触发少量滚动，不排队补播。
+  function roll(node: HTMLElement, initial: string) {
+    let last = initial;
+    let next = 0;
+    return {
+      update(value: string) {
+        if (value === last) return;
+        last = value;
+        const now = performance.now();
+        if (now < next || document.hidden || !motionEnabled()) return;
+        next = now + 300;
+        node.animate([{ transform: "translateY(.38em)", opacity: .55 },
+          { transform: "none", opacity: 1 }], { duration: 140, easing: "ease-out" });
+      }
+    };
+  }
 
   function bytes(value: number): string {
     if (!Number.isFinite(value) || value <= 0) return "0 B";
@@ -58,6 +77,14 @@
   async function stop(taskId: number, mode: "pause" | "cancel") {
     stopping = mode;
     // 页面那一侧负责把「暂停 / 取消」写进任务卡文案，它只认这个标记。
+    if (tasks.find(task => task.id === taskId)?.retryable) {
+      try {
+        await api.cancelDownload(taskId, mode);
+      } finally {
+        stopping = null;
+      }
+      return;
+    }
     markStop(mode);
     try {
       // 单文件下载（模组、资源包、世界包）另一套令牌；两处都叫一遍，谁在跑谁响应。
@@ -142,6 +169,7 @@
   {#if tasks.length === 0}
     <section class="panel empty">
       <p class="dim">还没有任务</p>
+      <a class="btn" href="/downloads">前往下载</a>
     </section>
   {:else}
     <ul class="task-list">
@@ -157,7 +185,7 @@
           {/if}
           {#if task.live}
             <div class="live">
-              <div class="bar"><span style:width={`${task.live.percent}%`}></span></div>
+              <div class="bar"><span style:transform={`scaleX(${task.live.percent / 100})`}></span></div>
               <div class="live-meta">
                 <span>{task.live.stage}</span>
                 {#if task.live.detail}
@@ -171,7 +199,7 @@
           {:else if task.status === "running"}
             <div class="live">
               <div class="bar" class:indeterminate={task.total === null}>
-                <span style:width={task.total ? `${task.percent}%` : "40%"}></span>
+                <span style:transform={task.total !== null ? `scaleX(${task.percent / 100})` : undefined}></span>
               </div>
               {#if task.note || task.total !== null || task.speed}
                 <div class="live-meta">
@@ -180,11 +208,14 @@
                   {/if}
                   {#if task.total !== null || task.speed}
                     <span class="dim">
-                      {#if task.total !== null}{bytes(task.received)} / {bytes(task.total)} · {Math.floor(
-                          task.percent,
-                        )}%{/if}{#if task.speed}{#if task.total !== null} · {/if}{bytes(
-                          task.speed,
-                        )}/s{eta(task.received, task.total, task.speed)}{/if}
+                      {#if task.total !== null}
+                        {@const percent = String(Math.floor(task.percent))}
+                        {bytes(task.received)} / {bytes(task.total)} · <span class="metric" use:roll={percent}>{percent}</span>%
+                      {/if}
+                      {#if task.speed}
+                        {@const speed = bytes(task.speed)}
+                        {#if task.total !== null} · {/if}<span class="metric" use:roll={speed}>{speed}</span>/s{eta(task.received, task.total, task.speed)}
+                      {/if}
                     </span>
                   {/if}
                 </div>
@@ -201,6 +232,7 @@
             </div>
           {/if}
           {#if task.status === "paused"}
+            <p class="dim small">仅本次打开期间可以继续，退出会清除暂停进度。</p>
             <div class="task-actions">
               <button class="btn primary" onclick={() => continueTask(task.id)}>继续</button>
               <button class="btn" onclick={() => removeTask(task.id)}>移除</button>
@@ -210,6 +242,9 @@
             <div class="task-actions">
               {#if task.output && !gone[task.id]}
                 <button class="btn" onclick={() => reveal(task)}>打开文件夹</button>
+              {/if}
+              {#if task.status === "failed" && task.retryable}
+                <button class="btn primary" onclick={() => retryDownload(task.id)}>重新下载</button>
               {/if}
               <button class="btn" onclick={() => removeTask(task.id)}>移除</button>
               {#if task.output && !gone[task.id]}
@@ -271,7 +306,7 @@
     background: var(--tint-3);
   }
   .empty {
-    padding: 18px;
+    display:grid; justify-items:center; gap:12px; padding:18px;
   }
   .task-list {
     list-style: none;
@@ -346,11 +381,20 @@
     height: 100%;
     border-radius: inherit;
     background: var(--yb-green, #7bd88f);
-    transition: width 0.25s ease;
+    transform-origin: left;
+    transition: transform var(--ui-fast) linear;
+  }
+  .metric {
+    display: inline-block;
+    font-variant-numeric: tabular-nums;
   }
   .live .bar.indeterminate span {
-    width: 40% !important;
-    animation: sweep 1.2s ease-in-out infinite;
+    width: 40%;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    :global(html:not([data-fx="static"])) .live .bar.indeterminate span {
+      animation: sweep 1.2s ease-in-out infinite;
+    }
   }
   @keyframes sweep {
     0% {

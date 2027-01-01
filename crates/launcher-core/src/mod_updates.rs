@@ -346,8 +346,7 @@ pub fn apply(
         &[job],
         cancel,
         4,
-        // 官方优先：镜像对 cdn.modrinth.com 只是 302 回 CDN，竞速反而可能抓住慢的那条。
-        crate::download::DownloadStrategy::OfficialFirst,
+        crate::download::strategy(),
         progress,
     )
     .map_err(|error| CoreError::InvalidInput(format!("下载新版本失败：{error}")))?;

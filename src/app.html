@@ -9,8 +9,8 @@
       // 界面材质在首帧前就定下来：设置页会同步写一份到 localStorage，
       // 否则启动时先按默认毛玻璃画一帧，再切成静态，会闪一下。
       try {
-        document.documentElement.dataset.fx =
-          localStorage.getItem("ybumcl.effects") === "static" ? "static" : "dynamic";
+        const fx = localStorage.getItem("ybumcl.effects");
+        document.documentElement.dataset.fx = fx === "static" || fx === "smooth" ? fx : "dynamic";
       } catch {
         document.documentElement.dataset.fx = "dynamic";
       }
@@ -18,7 +18,7 @@
     <style>
       html,
       body {
-        background: #0a0c11;
+        background: transparent;
       }
       /* 输入框/文本域用的右键菜单，样式跟应用里其它浮层保持一致。 */
       .app-menu {

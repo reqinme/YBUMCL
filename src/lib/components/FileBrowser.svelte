@@ -1,7 +1,7 @@
 <script lang="ts">
   // 目录浏览：地址栏（从 `root` 起算，出不去）+ 右侧 1/3 搜索框 + 文件列表 + 预览。
   // 日志、崩溃报告共用这一个组件，将来「文件」页也能直接复用。
-  import { onDestroy, onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import {
     api,
     onFileSearch,
@@ -58,6 +58,22 @@
     } finally {
       busy = false;
     }
+  }
+
+  // 圆盘中的列表行有缩放，会成为 fixed 的定位容器。把预览挂到应用根节点，
+  // 按窗口尺寸排版，同时继承当前主题，并沿用弹窗的异形窗口裁剪逻辑。
+  function mountPreview(node: HTMLElement) {
+    const previous = document.activeElement;
+    (node.closest(".app") ?? document.body).appendChild(node);
+    node.querySelector("pre")?.focus({ preventScroll: true });
+    return {
+      destroy() {
+        node.remove();
+        if (previous instanceof HTMLElement && previous.isConnected) {
+          previous.focus({ preventScroll: true });
+        }
+      }
+    };
   }
 
   /// 预览打开时落到末尾：日志最新的内容都在最后。
@@ -165,7 +181,7 @@
   }
 
   /// 换实例/换标签时回到根目录重读。
-  let currentRoot = root;
+  let currentRoot = untrack(() => root);
   $effect(() => {
     const next = root;
     if (next === currentRoot) return;
@@ -281,12 +297,27 @@
   </div>
 
   {#if preview}
-    <div class="textview">
-      <header>
-        <strong class="mono">{preview.name}</strong>
-        <button class="btn tiny ghost" onclick={() => (preview = null)}>关闭</button>
-      </header>
-      <pre bind:this={preEl} class="mono">{preview.body}</pre>
+    <div class="mask" use:mountPreview role="presentation"
+      onclick={(event) => { if (event.target === event.currentTarget) preview = null; }}
+      onkeydown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          preview = null;
+        } else if (event.key === "Tab") {
+          event.preventDefault();
+          const close = event.currentTarget.querySelector("button");
+          if (document.activeElement === close) preEl?.focus();
+          else close?.focus();
+        }
+      }}>
+      <div class="textview" role="dialog" aria-modal="true" aria-label={preview.name}>
+        <header>
+          <strong class="mono" title={preview.name}>{preview.name}</strong>
+          <button class="btn tiny ghost" onclick={() => (preview = null)}>关闭</button>
+        </header>
+        <pre bind:this={preEl} class="mono" tabindex="-1">{preview.body}</pre>
+      </div>
     </div>
   {/if}
 </div>
@@ -397,34 +428,51 @@
     display: flex;
     gap: 8px;
   }
-  .textview {
+  .mask {
     position: fixed;
-    inset: 8% 12%;
-    z-index: 40;
+    inset: 0;
+    z-index: 70;
+    display: grid;
+    place-items: center;
+    background: rgb(0 0 0 / 45%);
+  }
+  .textview {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 14px 16px;
-    border-radius: 14px;
-    border: 1px solid var(--border);
-    background: rgba(12, 15, 21, 0.96);
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+    width: min(86vw, 1120px);
+    height: 82vh;
+    padding: 0 20px 16px;
+    border-radius: 18px;
+    background: var(--panel-solid);
+    color: var(--text);
+    box-shadow: 0 18px 48px rgb(0 0 0 / 40%);
   }
   .textview header {
     display: flex;
     align-items: center;
     gap: 12px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--border);
   }
+  .textview strong {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: 15px;
+  }
+  .textview button { flex: none; }
   .textview pre {
     flex: 1;
     min-height: 0;
     overflow: auto;
+    overscroll-behavior: contain;
     margin: 0;
-    font-size: 12px;
-    line-height: 1.5;
+    padding: 12px 8px 0 0;
+    font-size: 13px;
+    line-height: 1.6;
     white-space: pre-wrap;
-    word-break: break-all;
-    color: var(--text-dim);
+    overflow-wrap: anywhere;
+    color: var(--text);
     /* 主题在 body 上全局禁选，这里单独放开，好让日志能拖选复制。 */
     -webkit-user-select: text;
     user-select: text;

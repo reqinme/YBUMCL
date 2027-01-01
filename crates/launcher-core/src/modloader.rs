@@ -11,7 +11,8 @@ use crate::{
     download::DownloadError, io_error, safe_component, safe_relative, CancellationToken,
     InstallProgress, InstallRequest, InstallSummary,
 };
-use reqwest::{blocking::Client, redirect::Policy, Url};
+use reqwest::{redirect::Policy, Url};
+use crate::proxy::{Pool as Client, SendVia};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
@@ -195,31 +196,32 @@ fn host_trusted(host: Option<&str>) -> bool {
 }
 
 fn client() -> Result<Client> {
-    crate::proxy::apply(Client::builder())
-        .https_only(true)
-        .redirect(Policy::custom(|attempt| {
-            // BMCLAPI 会 302 到各家高校镜像（hit / cernet / ...），路径里保留了 /bmclapi/。
-            let mirror_path = attempt.url().path().contains("/bmclapi/");
-            if attempt.previous().len() >= 5 {
-                attempt.error("too many redirects")
-            } else if host_trusted(attempt.url().host_str()) || mirror_path {
-                attempt.follow()
+    Client::new(|| {
+        reqwest::blocking::Client::builder()
+            .https_only(true)
+            .redirect(Policy::custom(|attempt| {
+                // BMCLAPI 会 302 到各家高校镜像（hit / cernet / ...），路径里保留了 /bmclapi/。
+                let mirror_path = attempt.url().path().contains("/bmclapi/");
+                if attempt.previous().len() >= 5 {
+                    attempt.error("too many redirects")
+                } else if host_trusted(attempt.url().host_str()) || mirror_path {
+                    attempt.follow()
+                } else {
+                    attempt.error("redirect to untrusted host")
+                }
+            }))
+            .connect_timeout(Duration::from_secs(20))
+            // 镜像慢时 7 MB 的安装器要 100 s 以上，给足余量再交给取消按钮。
+            .timeout(Duration::from_secs(240))
+            // 国内 IPv6 路由常常连上即被重置，优先用 IPv4。
+            .local_address(if cfg!(windows) {
+                Some(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
             } else {
-                attempt.error("redirect to untrusted host")
-            }
-        }))
-        .connect_timeout(Duration::from_secs(20))
-        // 镜像慢时 7 MB 的安装器要 100 s 以上，给足余量再交给取消按钮。
-        .timeout(Duration::from_secs(240))
-        // 国内 IPv6 路由常常连上即被重置，优先用 IPv4。
-        .local_address(if cfg!(windows) {
-            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
-        } else {
-            None
-        })
-        .user_agent(crate::user_agent())
-        .build()
-        .map_err(|e| DownloadError::Network(e.to_string()))
+                None
+            })
+            .user_agent(crate::user_agent())
+    })
+    .map_err(|e| DownloadError::Network(e.to_string()))
 }
 fn fetch(client: &Client, url: &str, limit: u64, cancel: &CancellationToken) -> Result<Vec<u8>> {
     fetch_progress(client, url, limit, cancel, |_| {})
@@ -259,7 +261,7 @@ fn fetch_once(
     check(cancel)?;
     let mut response = client
         .get(trusted_url(url)?)
-        .send()
+        .via(client)
         .and_then(|r| r.error_for_status())
         .map_err(|e| DownloadError::Network(e.to_string()))?;
     let mut result = Vec::new();
@@ -403,23 +405,32 @@ fn prefer_stable_neoforge(
 }
 
 fn load_modloader_versions(loader: ModLoader, game_version: &str) -> Result<Vec<ModLoaderVersion>> {
-    // 先问 BMCLAPI（快），失败再回落官方 maven 目录（慢，NeoForge 可能直接不通）。
-    match bmcl_modloader_versions(loader, game_version) {
-        Ok(versions) if !versions.is_empty() => Ok(versions),
-        _ => {
-            catalog_prefix(loader, game_version)?;
-            parse_catalog(
-                &fetch(
-                    &client()?,
-                    &format!("{}/maven-metadata.xml", base(loader)),
-                    META_LIMIT,
-                    &CancellationToken::default(),
-                )?,
-                loader,
-                game_version,
-            )
+    catalog_prefix(loader, game_version)?;
+    let official = format!("{}/maven-metadata.xml", base(loader));
+    let mirror = match loader {
+        ModLoader::Forge => format!("{BMCL_FORGE}/{}", game_version.replace('-', "_")),
+        ModLoader::NeoForge => format!("{BMCL_NEOFORGE}/neoforge"),
+        _ => return Err(invalid("Unsupported catalog")),
+    };
+    let pool = client()?;
+    let mut urls = vec![official.clone(), mirror];
+    pool.order(&mut urls, crate::download::strategy(), |url| {
+        url != official
+    });
+    let mut last = Ok(Vec::new());
+    for url in urls {
+        let result = if url == official {
+            fetch(&pool, &url, META_LIMIT, &CancellationToken::default())
+                .and_then(|bytes| parse_catalog(&bytes, loader, game_version))
+        } else {
+            bmcl_modloader_versions(loader, game_version)
+        };
+        if result.as_ref().is_ok_and(|list| !list.is_empty()) {
+            return result;
         }
+        last = result;
     }
+    last
 }
 
 /// BMCLAPI 的加载器版本清单。两个接口都是「一整个目录的 JSON」：
@@ -1332,12 +1343,17 @@ fn processor_library(
         return Ok(path);
     }
     let official = format!("https://maven.minecraftforge.net/{relative}");
-    let candidates = [
+    let mut candidates = vec![
         format!("https://bmclapi2.bangbang93.com/maven/{relative}"),
         mirror_maven(&official, mirror),
         official,
         format!("https://maven.neoforged.net/releases/{relative}"),
     ];
+    candidates.dedup();
+    candidates.retain(|url| trusted_url(url).is_ok());
+    http.order(&mut candidates, crate::download::strategy(), |url| {
+        url.starts_with("https://bmclapi2.bangbang93.com/")
+    });
     for candidate in candidates {
         match fetch_once(http, &candidate, 64 * 1024 * 1024, cancel, &mut |_| {}) {
             Ok(bytes) if !bytes.is_empty() => {
@@ -1834,7 +1850,7 @@ fn install_forge_family(
     // 1.13 以前的 Forge 安装包不在 maven 上，先问 BMCL 的构建下载接口；
     // 那边给的是裸 jar，没有 `.sha1` 可对，跳过校验。
     let legacy = match r.loader {
-        ModLoader::Forge => {
+        ModLoader::Forge if r.strategy.allows_mirror() => {
             crate::loader_catalog::forge_legacy_installer(&r.game_version, &r.loader_version, cancel)
         }
         _ => None,
@@ -2159,6 +2175,11 @@ fn install_cleanroom(
     candidates.push(package.url.clone());
     let mut seen = std::collections::HashSet::new();
     candidates.retain(|url| seen.insert(url.clone()));
+    candidates.retain(|url| trusted_url(url).is_ok());
+    http.order(&mut candidates, r.strategy, |url| url != package.url);
+    if candidates.is_empty() {
+        return Err(invalid("没有可用的安装器来源"));
+    }
     let mut bytes = None;
     let last = candidates.len() - 1;
     for (index, candidate) in candidates.iter().enumerate() {
@@ -2330,7 +2351,7 @@ fn optifine_jar_bytes(
         .get(&page)
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .timeout(short)
-        .send()
+        .via(http)
     {
         Ok(response) => response,
         Err(error) => return (None, format!("官网页面打不开：{error}")),
@@ -2358,7 +2379,7 @@ fn optifine_jar_bytes(
         .header("Referer", &page)
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .timeout(std::time::Duration::from_secs(180))
-        .send()
+        .via(http)
     {
         Ok(response) => response,
         Err(error) => return (None, format!("官网下载失败：{error}")),
@@ -2434,6 +2455,16 @@ fn optifine_installer_bytes(
     let mirror = |token: &CancellationToken| optifine_mirror_bytes(mirrored, token);
     let missing = |text: String| DownloadError::Invalid(text);
 
+    let strategy = if strategy == DownloadStrategy::Sequential {
+        let page = trusted_url(&format!("https://optifine.net/adloadx?f={official_name}"))?;
+        if http.prefer(&[page, trusted_url(mirrored)?]) == 1 {
+            DownloadStrategy::MirrorFirst
+        } else {
+            DownloadStrategy::OfficialFirst
+        }
+    } else {
+        strategy
+    };
     match strategy {
         DownloadStrategy::OfficialOnly => match official(cancel) {
             (Some(bytes), _) => Ok(bytes),

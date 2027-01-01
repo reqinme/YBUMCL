@@ -11,14 +11,74 @@ use serde::{Deserialize, Serialize};
 use crate::portable::Paths;
 
 const SETTINGS_FILE: &str = "settings.json";
-const SCHEMA_VERSION: u32 = 14;
+const SCHEMA_VERSION: u32 = 15;
 /// 默认堆内存：现代版本 2 GB 起，低于 1 GB 很多模组包会直接 OOM。
 pub const DEFAULT_MEMORY_MB: u32 = 4096;
 pub const MAX_MEMORY_MB: u32 = 32768;
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OrbitAppearance {
+    pub scale_percent: Option<u16>,
+    pub density: Option<String>,
+    pub theme: String,
+    pub custom: Option<OrbitColors>,
+    pub opacity: u8,
+    pub effects: String,
+    pub show_splash: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct OrbitColors {
+    pub disk: String,
+    pub tile: String,
+    pub accent: String,
+    pub text: String,
+    pub line: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiquidGlass {
+    pub desktop: bool,
+    pub frost: u8,
+    pub bend: u8,
+    pub motion: u8,
+}
+
+impl Default for LiquidGlass {
+    fn default() -> Self {
+        Self { desktop: false, frost: 54, bend: 78, motion: 76 }
+    }
+}
+
+impl LiquidGlass {
+    fn clamp_values(&mut self) {
+        self.frost = self.frost.min(100);
+        self.bend = self.bend.min(100);
+        self.motion = self.motion.min(100);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppearanceTheme {
+    Original,
+    #[default]
+    #[serde(other)]
+    Liquid,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    pub classic_theme: AppearanceTheme,
+    pub orbit_theme: AppearanceTheme,
+    pub classic_glass: Option<LiquidGlass>,
+    // 保留旧字段作为环形模式的参数，桌面采样授权只在这里生效。
+    pub liquid_glass: LiquidGlass,
+    pub player_motion: String,
     pub schema_version: u32,
     /// 新建实例时的默认玩家名。
     pub username: String,
@@ -28,7 +88,7 @@ pub struct Settings {
     pub java_path: String,
     /// 是否播放启动动画。
     pub show_splash: bool,
-    /// 下载源策略：`sequential`（顺序换源，默认）、`race`（两者竞速）、`official-first`、`mirror-first`、
+    /// 下载源策略：`sequential`（测速优选，默认）、`race`（两者竞速）、`official-first`、`mirror-first`、
     /// `mirror-only`、`official-only`。没有镜像路由的文件永远只走官方。
     #[serde(default)]
     pub download_strategy: Option<String>,
@@ -39,9 +99,11 @@ pub struct Settings {
     /// 「安装光球」的颜色（`#rrggbb`），点安装后飞向下载圆环的那颗球。
     #[serde(default = "default_install_ball_color")]
     pub install_ball_color: String,
-    /// 界面材质：`dynamic`（毛玻璃 + 动效，默认）或 `static`（不透明面板，省 GPU）。
+    /// 界面效果：dynamic 精致（兼容旧版动态）、smooth 流畅、static 静态。
     #[serde(default = "default_effects")]
     pub effects: String,
+    /// 经典和环形共用的页面切换方式。
+    pub page_transition: String,
 
     /// 工具页里被放进「便捷功能」的卡片 id（`disk`/`cache`/`clean`/`java`/`shortcuts`/`about`）。
     /// 只影响是否多显示一份，卡片本身始终留在自己的分类里。
@@ -90,6 +152,8 @@ pub struct Settings {
     pub mirror_race: bool,
     /// 首页左侧实例栏是否收起。
     pub home_rail_collapsed: bool,
+    pub orbit_mode: bool,
+    pub orbit_appearance: Option<OrbitAppearance>,
     /// 内容与实例的版本/加载器不匹配时是否给黄字提示（仍可下载）。
     pub compat_warning: bool,
     /// 下载社区资源时的文件名格式（0..=4，与 PCL 的 NameFormatV2 一致）。
@@ -158,6 +222,7 @@ impl Default for Settings {
             isolation_mode: "all".into(),
             install_ball_color: default_install_ball_color(),
             effects: default_effects(),
+            page_transition: "soft".into(),
             toolbox_pins: Vec::new(),
             memory_optimize: false,
             window_title: String::new(),
@@ -174,6 +239,13 @@ impl Default for Settings {
             speed_limit: 0,
             mirror_race: true,
             home_rail_collapsed: false,
+            orbit_mode: false,
+            classic_theme: AppearanceTheme::default(),
+            orbit_theme: AppearanceTheme::default(),
+            classic_glass: None,
+            liquid_glass: LiquidGlass::default(),
+            player_motion: "gentle".into(),
+            orbit_appearance: None,
             page_size: default_page_size(),
             split_ratio: default_split_ratio(),
             versions_split_ratio: default_versions_split_ratio(),
@@ -202,7 +274,7 @@ fn default_process_priority() -> String {
 }
 
 fn default_proxy_mode() -> String {
-    "system".into()
+    "adaptive".into()
 }
 
 fn default_window_size() -> String {
@@ -245,12 +317,20 @@ impl Settings {
         }
         self.username = self.username.trim().chars().take(24).collect();
         self.memory_mb = self.memory_mb.clamp(512, MAX_MEMORY_MB);
-        // 界面材质只有两档；认不出的值一律回落到动态。
-        self.effects = if self.effects == "static" {
-            "static".into()
-        } else {
-            "dynamic".into()
-        };
+        self.liquid_glass.clamp_values();
+        // 旧版两种模式共用一组滑块。首次读取时复制一次，此后独立保存。
+        let classic = self.classic_glass.get_or_insert_with(|| self.liquid_glass.clone());
+        classic.desktop = false;
+        classic.clamp_values();
+        if self.player_motion != "rich" {
+            self.player_motion = "gentle".into();
+        }
+        if !matches!(self.effects.as_str(), "static" | "smooth" | "dynamic") {
+            self.effects = default_effects();
+        }
+        if self.page_transition != "slide" {
+            self.page_transition = "soft".into();
+        }
         // 三个启动选项只认白名单，认不出的回落到默认。
         self.window_title = self.window_title.trim().chars().take(128).collect();
         self.launcher_visibility = if self.launcher_visibility == "minimize" {
@@ -262,13 +342,13 @@ impl Settings {
             "realtime" | "high" | "above" | "below" | "idle" => self.process_priority.clone(),
             _ => "normal".into(),
         };
-        self.proxy_mode = if self.proxy_mode == "direct" {
-            "direct".into()
-        } else if self.proxy_mode == "manual" {
-            "manual".into()
-        } else {
-            "system".into()
-        };
+        // v15：原默认“跟随系统”改为自适应，保留用户指定的直连和手动代理。
+        self.proxy_mode = match self.proxy_mode.as_str() {
+            "direct" => "direct",
+            "manual" => "manual",
+            "system" if self.schema_version >= 15 => "system",
+            _ => "adaptive",
+        }.into();
         self.proxy_url = self.proxy_url.trim().chars().take(256).collect();
         self.window_size = match self.window_size.as_str() {
             "1280x720" | "1600x900" | "1920x1080" => self.window_size.clone(),
@@ -368,6 +448,100 @@ impl Settings {
         self.toolbox_pins = pins;
         self.schema_version = SCHEMA_VERSION;
         self
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::Settings;
+
+    #[test]
+    fn adaptive_proxy_migrates_only_the_old_default() {
+        assert_eq!(Settings::default().proxy_mode, "adaptive");
+        for (schema, mode, expected) in [
+            (14, "system", "adaptive"),
+            (14, "direct", "direct"),
+            (14, "manual", "manual"),
+            (15, "system", "system"),
+            (15, "adaptive", "adaptive"),
+        ] {
+            let mut old = Settings::default();
+            old.schema_version = schema;
+            old.proxy_mode = mode.into();
+            old.download_strategy = Some("official-only".into());
+            let saved = old.sanitized();
+            assert_eq!(saved.proxy_mode, expected);
+            assert_eq!(saved.download_strategy.as_deref(), Some("official-only"));
+        }
+    }
+
+    #[test]
+    fn player_motion_round_trips_and_defaults_to_gentle() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.player_motion, "gentle");
+        for (input, expected) in [("rich", "rich"), ("gentle", "gentle"), ("other", "gentle")] {
+            let value = serde_json::json!({"playerMotion": input});
+            let settings: Settings = serde_json::from_value(value).unwrap();
+            assert_eq!(serde_json::to_value(settings.sanitized()).unwrap()["playerMotion"], expected);
+        }
+    }
+
+    #[test]
+    fn themes_migrate_and_round_trip_independently() {
+        let old: Settings = serde_json::from_str(
+            r#"{"liquidGlass":{"desktop":true,"frost":17,"motion":82}}"#,
+        ).unwrap();
+        let mut saved = serde_json::to_value(old.sanitized()).unwrap();
+        assert_eq!(saved["orbitTheme"], "liquid");
+        assert_eq!(saved["classicTheme"], "liquid");
+        assert_eq!(saved["classicGlass"]["frost"], 17);
+        assert_eq!(saved["classicGlass"]["desktop"], false);
+        saved["classicTheme"] = "original".into();
+        saved["classicGlass"]["frost"] = 135.into();
+        saved["classicGlass"]["desktop"] = true.into();
+        saved["orbitTheme"] = "unknown".into();
+        let settings: Settings = serde_json::from_value(saved).unwrap();
+        let result = serde_json::to_value(settings.sanitized()).unwrap();
+        assert_eq!(result["classicTheme"], "original");
+        assert_eq!(result["orbitTheme"], "liquid");
+        assert_eq!(result["classicGlass"]["desktop"], false);
+        assert_eq!(result["classicGlass"]["frost"], 100);
+        assert_eq!(result["liquidGlass"]["frost"], 17);
+        assert_eq!(result["liquidGlass"]["desktop"], true);
+    }
+
+    #[test]
+    fn glass_is_opt_in_and_preserves_adjustments() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.liquid_glass.desktop);
+        let new: Settings = serde_json::from_str(
+            r#"{"liquidGlass":{"desktop":true,"frost":0,"bend":112}}"#,
+        ).unwrap();
+        let saved = serde_json::to_value(new.sanitized()).unwrap();
+        assert_eq!(saved["liquidGlass"], serde_json::json!({
+            "desktop":true,"frost":0,"bend":100,"motion":76
+        }));
+    }
+
+    #[test]
+    fn old_settings_and_motion_modes_round_trip() {
+        let old: Settings = serde_json::from_str(r#"{"effects":"static"}"#).unwrap();
+        let mut settings = old.sanitized();
+        assert_eq!(settings.effects, "static");
+        assert_eq!(settings.page_transition, "soft");
+        settings.page_transition = "slide".into();
+        for mode in ["smooth", "dynamic", "static"] {
+            settings.effects = mode.into();
+            let json = serde_json::to_string(&settings).unwrap();
+            let restored = serde_json::from_str::<Settings>(&json).unwrap().sanitized();
+            assert_eq!(restored.effects, mode);
+            assert_eq!(restored.page_transition, "slide");
+        }
+        settings.effects = "unknown".into();
+        settings.page_transition = "unknown".into();
+        let fallback = settings.sanitized();
+        assert_eq!(fallback.effects, "dynamic");
+        assert_eq!(fallback.page_transition, "soft");
     }
 }
 

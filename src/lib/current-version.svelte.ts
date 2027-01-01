@@ -1,32 +1,35 @@
-/// 当前实例：首页左栏「版本」列表里选中的那一个。
-/// 下载内容时拿它当默认落点（PCL 也是这个口径：当前实例合适就用当前实例）。
-const KEY = "ybumcl.currentVersion";
+// 目录和版本名共同标识实例。旧版只记一个名称，首次读取列表时迁移一次。
+const legacy = "ybumcl.currentVersion";
+const selections = $state<Record<string,string | null>>({});
 
-function read(): string | null {
-  try {
-    const value = localStorage.getItem(KEY);
-    return value && value.trim() ? value : null;
-  } catch {
-    return null;
-  }
+function key(dir: string) {
+  return legacy + ":" + dir.trim().replaceAll("/", "\\").replace(/\\+$/, "").toLowerCase();
 }
 
-export const currentVersion = $state<{ id: string | null }>({ id: read() });
-
-export function setCurrentVersion(id: string | null) {
-  currentVersion.id = id;
-  try {
-    if (id) localStorage.setItem(KEY, id);
-    else localStorage.removeItem(KEY);
-  } catch {
-    // localStorage 不可用就只在本次运行里记住
-  }
+export function currentId(dir: string): string | null {
+  if (!dir) return null;
+  const k = key(dir);
+  if (selections[k] !== undefined) return selections[k];
+  try { return localStorage.getItem(k); } catch { return null; }
 }
 
-/// 列表换了之后校正一下：记住的实例还在就用它，不在了退回第一个。
-export function pickCurrent(list: { id: string }[]): string | null {
-  const stored = currentVersion.id;
-  const found = stored && list.some((item) => item.id === stored) ? stored : (list[0]?.id ?? null);
-  if (found !== stored) setCurrentVersion(found);
+export function setCurrentVersion(dir: string, id: string | null) {
+  if (!dir) return;
+  const k = key(dir);
+  selections[k] = id;
+  try {
+    if (id) localStorage.setItem(k, id);
+    else localStorage.removeItem(k);
+    localStorage.removeItem(legacy);
+  } catch { /* 本次会话仍可使用 */ }
+}
+
+export function pickCurrent(dir: string, list: { id: string; supported: boolean }[]): string | null {
+  let stored = currentId(dir);
+  if (!stored) {
+    try { stored = localStorage.getItem(legacy); } catch { /* ignore */ }
+  }
+  const found = list.find(v => v.id === stored)?.id ?? list.find(v => v.supported)?.id ?? list[0]?.id ?? null;
+  if (found !== currentId(dir) || stored !== found) setCurrentVersion(dir, found);
   return found;
 }

@@ -114,28 +114,8 @@ fn write(file: &Path, icon: &str) {
     let _ = fs::rename(&temp, file);
 }
 
-/// MCIM 的图片镜像：CDN 主机换掉、路径不变，官方图取不到时再试一次。
-fn mirrored(url: &str) -> Option<String> {
-    const HOSTS: [(&str, &str); 3] = [
-        ("cdn.modrinth.com", "mod.mcimirror.top"),
-        ("media.forgecdn.net", "mod.mcimirror.top"),
-        ("edge.forgecdn.net", "mod.mcimirror.top"),
-    ];
-    HOSTS.iter().find_map(|(from, to)| {
-        url.contains(&format!("//{from}/"))
-            .then(|| url.replace(&format!("//{from}/"), &format!("//{to}/")))
-    })
-}
-
 fn fetch(url: &str) -> Result<Option<String>, String> {
-    let bytes = match launcher_core::download::fetch_icon_bytes(url) {
-        Ok(bytes) => bytes,
-        Err(primary) => match mirrored(url) {
-            Some(backup) => launcher_core::download::fetch_icon_bytes(&backup)
-                .map_err(|_| primary.to_string())?,
-            None => return Err(primary.to_string()),
-        },
-    };
+    let bytes = launcher_core::download::fetch_icon_bytes(url).map_err(|e| e.to_string())?;
     Ok(match launcher_core::icons::inspect(&bytes) {
         // 纯白、纯透明或根本不是图片：记成「没有图标」，界面显示项目名占位。
         None => None,

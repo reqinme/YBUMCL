@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { glassLight } from "$lib/glass-light";
   import { onMount } from "svelte";
   import { page } from "$app/state";
   import { OFFICIAL_SKINS } from "$lib/official-skins";
@@ -51,8 +52,8 @@
     if (!box || !active) return;
     const outer = box.getBoundingClientRect();
     const inner = active.getBoundingClientRect();
-    pillX = inner.left - outer.left;
-    pillY = inner.top - outer.top;
+    pillX = inner.left - outer.left - box.clientLeft;
+    pillY = inner.top - outer.top - box.clientTop;
     pillW = inner.width;
     pillH = inner.height;
     if (!pillReady) {
@@ -180,7 +181,7 @@
   });
 </script>
 
-<nav class="nav">
+<nav class="nav" class:home={page.url.pathname === "/"}>
   <a class="brand" href="/">
     <Logo size={34} />
     <div class="name">
@@ -198,7 +199,8 @@
         aria-hidden="true"
       ></span>
       {#each items as item (item.href)}
-        <a class="link" class:active={isActive(item.href)} href={item.href}>{item.label}</a>
+        <a class="link" class:glass-light={page.url.pathname === "/"} use:glassLight={page.url.pathname === "/"}
+          class:active={isActive(item.href)} aria-current={isActive(item.href) ? "page" : undefined} href={item.href}>{item.label}</a>
       {/each}
     </div>
 
@@ -243,6 +245,22 @@
     column-gap: 16px;
     padding: 0 var(--gutter);
   }
+  .nav.home {
+    --text-dim: rgb(255 255 255 / .79);
+    --text-2: rgb(255 255 255 / .88);
+    text-shadow:0 1px 4px #0008;
+  }
+  .home .links {
+    background:linear-gradient(175deg,#ffffff12,transparent),rgb(12 19 28 / .48);
+    backdrop-filter:var(--glass-14-soft);
+    border-color:var(--glint);
+  }
+  .home .pill {
+    background: linear-gradient(#ffffff36, #ffffff18);
+    box-shadow:inset 0 1px var(--glint-strong), inset 0 0 0 1px var(--glint),0 3px 8px #0002;
+  }
+  .home .link { --light-size:88px; --light-strength:.15; }
+  :global(html[data-fx="static"]) .home .links { background:var(--panel-solid); }
   .brand {
     display: flex;
     align-items: center;

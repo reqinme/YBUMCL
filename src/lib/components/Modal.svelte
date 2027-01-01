@@ -33,7 +33,7 @@
 {#if open}
   <div class="mask" role="presentation" onclick={onclose} onkeydown={() => {}}>
     <div
-      class="dialog"
+      class="dialog glass-dialog"
       class:wide
       style={width ? `width: ${width};` : undefined}
       role="dialog"
@@ -78,8 +78,7 @@
     padding: 18px 20px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border-strong);
-    background: var(--panel-solid);
-    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+
   }
   h3 {
     margin: 0;

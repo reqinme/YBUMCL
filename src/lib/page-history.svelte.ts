@@ -1,4 +1,5 @@
 import { untrack } from "svelte";
+import { orbit } from "./orbit.svelte";
 import { goto } from "$app/navigation";
 
 /// 返回导航：按「层」走，不按访问顺序走。
@@ -117,7 +118,7 @@ export async function goBackPage(): Promise<boolean> {
 
   const path = current.href.split("?")[0];
   // 版本设置里还在别的分类：先回「概览」。
-  if (levelOf(path) === 2 && detailBack?.()) {
+  if ((levelOf(path) === 2 || orbit.enabled) && detailBack?.()) {
     return true;
   }
   // 特殊页：回到打开它的那一页。

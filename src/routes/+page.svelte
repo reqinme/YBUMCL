@@ -6,10 +6,13 @@
   import { api, type Settings, type VersionView } from "$lib/api";
   import { startVersion } from "$lib/launch";
   import { isLaunching } from "$lib/launch-pending.svelte";
+  import { orbit } from "$lib/orbit.svelte";
+  import OrbitHome from "$lib/components/OrbitHome.svelte";
+  import { glassLight } from "$lib/glass-light";
   import LaunchFill from "$lib/components/LaunchFill.svelte";
   import { resolveIconUrl } from "$lib/version-icon";
-  import { currentVersion, pickCurrent, setCurrentVersion } from "$lib/current-version.svelte";
-  import { absorbCategories, isStarred, starredIds } from "$lib/starred.svelte";
+  import { currentId, pickCurrent, setCurrentVersion } from "$lib/current-version.svelte";
+  import { absorbCategories, isStarred } from "$lib/starred.svelte";
   import { folderState, loadFolders } from "$lib/game-folders.svelte";
   import { absorbOrder, orderFor } from "$lib/view-order.svelte";
   import { sortVersions } from "$lib/version-sort";
@@ -19,34 +22,58 @@
   /// 当前游戏目录，星标按目录分开记。
   let gameDir = $state("");
   let settings = $state<Settings | null>(null);
-  /// 选中的实例同时记到全局：下载内容时拿它当默认落点。
-  let selectedId = $state<string | null>(currentVersion.id);
+  let failed = $state(false);
+  let running = $state<string[]>([]);
+  let open = $state(false);
+  let ready = $state(false);
+  let popup = $state<HTMLElement>();
+  let trigger = $state<HTMLButtonElement>();
+  let revision = 0;
+  function choose(id: string) {
+    setCurrentVersion(gameDir,id);
+    open = false;
+    trigger?.focus();
+  }
+  async function refreshRuns() {
+    running = (await api.listRuns().catch(() => [])).map(run => run.versionId);
+  }
   let busy = $state(false);
   /// 实例自己的图标（`versions/<id>/icon.png` 或 PCL 设过的），没有就按状态用内置方块图。
   let icons = $state<Record<string, string>>({});
 
-  /// 左栏列「当前文件夹」的全部实例：星标置顶，其余按用户选的排序方式排。
   const shown = $derived(
     sortVersions(versions, orderFor(gameDir), (id) => isStarred(gameDir, id))
   );
-  const selected = $derived(shown.find((item) => item.id === selectedId) ?? shown[0] ?? null);
-  const collapsed = $derived(settings?.homeRailCollapsed ?? false);
+  const selected = $derived(gameDir === folderState.active ? shown.find(v => v.id === currentId(gameDir)) ?? null : null);
+  const quick = $derived.by(() => {
+    const ordered = sortVersions(versions,"recent",id => isStarred(gameDir,id));
+    const pinned = ordered.filter(v => isStarred(gameDir,v.id));
+    const recent = ordered.filter(v => !isStarred(gameDir,v.id)).slice(0,6);
+    const list = [...pinned,...recent];
+    if (selected && !list.includes(selected)) list.push(selected);
+    return list;
+  });
   const memory = $derived(selected?.maxMemoryMb || settings?.memoryMb || 0);
-  const username = $derived(settings?.username || "");
-
-  /// 读当前文件夹的版本；左栏和「启动」用的都是这一份。
   async function loadVersions(): Promise<void> {
+    const dir = folderState.active;
+    const request = ++revision;
+    failed = false;
     try {
       const [list, cats] = await Promise.all([api.listVersions(), api.listCategories()]);
+      if (request !== revision || dir !== folderState.active) return;
+      if (dir !== gameDir) icons = {};
       versions = list;
-      gameDir = folderState.active;
+      gameDir = dir;
       absorbCategories(gameDir, cats.tags);
       absorbOrder(gameDir, cats.order);
-      selectedId = pickCurrent(
+      pickCurrent(gameDir,
         sortVersions(list, orderFor(gameDir), (id) => isStarred(gameDir, id))
       );
-      void loadIcons(list);
+      ready = true;
+      void loadIcons(list, request);
     } catch (e) {
+      if (request !== revision) return;
+      failed = true;
       showError("读取版本列表失败", "主页没拿到版本清单。", String(e));
     }
   }
@@ -54,31 +81,31 @@
   let unlisten: (() => void) | null = null;
 
   onMount(() => {
-    void boot();
-    return () => unlisten?.();
-  });
-
-  async function boot(): Promise<void> {
-    try {
-      settings = await api.loadSettings();
-    } catch {
-      /* 读不到设置就先用默认值 */
-    }
-    await loadFolders();
-    await loadVersions();
-    // 版本页切了文件夹，主页跟着换；装完/删完也重读一次。
-    unlisten = await onVersionsChanged(() => {
-      if (folderState.active === gameDir) void loadVersions();
+    let alive = true;
+    void refreshRuns();
+    const timer = setInterval(refreshRuns, 3000);
+    void api.loadSettings().then(s => settings = s).catch(() => {});
+    void loadFolders().then(async () => {
+      if (!alive) return;
+      const stop = await onVersionsChanged(event => {
+        if (event.gameDir === folderState.active) void loadVersions();
+      });
+      if (!alive) return stop();
+      unlisten = stop;
     });
-  }
-
-  // 文件夹在别处被切换时（版本页点选、加了新目录），这里同步重读。
-  $effect(() => {
-    const active = folderState.active;
-    if (active && active !== gameDir) void loadVersions();
+    return () => { alive = false; revision++; clearInterval(timer); unlisten?.(); };
   });
 
-  async function loadIcons(list: VersionView[]): Promise<void> {
+  $effect(() => {
+    const dir = folderState.active;
+    if (dir && dir !== gameDir) {
+      open = false;
+      ready = false;
+      void loadVersions();
+    } else if (!dir && !folderState.loading) ready = true;
+  });
+
+  async function loadIcons(list: VersionView[], request: number): Promise<void> {
     const found: Record<string, string> = {};
     await Promise.all(
       list.map(async (version) => {
@@ -86,95 +113,65 @@
         if (url) found[version.id] = url;
       })
     );
-    icons = found;
-  }
-
-  async function toggleRail() {
-    if (!settings) return;
-    const next: Settings = { ...settings, homeRailCollapsed: !settings.homeRailCollapsed };
-    settings = next; // 先动界面，再落盘：折叠这种小动作不该等 IO。
-    try {
-      await api.saveSettings(next);
-    } catch (e) {
-      showError("保存设置失败", "侧栏折叠状态没有写进配置文件。", String(e));
-    }
+    if (revision === request) icons = found;
   }
 
   async function launch() {
-    if (!selected) return;
+    if (!selected?.supported || busy) return;
+    if (running.includes(selected.id)) announce("该版本已在运行，再开一份会共用存档和日志");
     busy = true;
     try {
       await startVersion(selected);
     } catch (e) {
-      showError("启动失败", "游戏没有起来，看日志里的最后几行。", String(e), "game");
+      showError("启动失败", "游戏没有起来，看日志里的最后几行。", String(e), "game", selected ?? undefined);
     } finally {
       busy = false;
     }
   }
 </script>
 
-<div class="home" class:collapsed>
-  <button
-    class="handle"
-    class:open={!collapsed}
-    title={collapsed ? "展开版本栏" : "收起版本栏"}
-    onclick={toggleRail}
-  >
-    <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
-      {#if collapsed}
-        <polyline points="9 6 15 12 9 18" />
-      {:else}
-        <polyline points="15 6 9 12 15 18" />
-      {/if}
-    </svg>
-  </button>
-
-  <aside class="rail" class:hidden={collapsed}>
-    <div class="rail-head">
-      <span class="rail-title">版本</span>
-    </div>
-
-    <div class="rail-list">
-      {#each shown as version (version.id)}
-        <button
-          class="item"
-          class:active={version.id === selected?.id}
-          title={version.id}
-          onclick={() => {
-            selectedId = version.id;
-            setCurrentVersion(version.id);
-          }}
-        >
-          <img
-            class="mark"
-            src={resolveIconUrl(icons[version.id] ?? version.icon ?? null, version.channel, version.loaders)}
-            alt=""
-          />
-          <span class="meta">
-            <strong>{version.id}</strong>
-            <small>{version.kind}</small>
-          </span>
-        </button>
-      {/each}
-    </div>
-
-    <button class="btn new" onclick={() => goto("/downloads")} title="去下载一个版本">＋ 下载版本</button>
-  </aside>
-
+<svelte:window onpointerdown={e => {
+  if (open && !popup?.contains(e.target as Node)) open = false;
+}} onkeydown={e => {
+  if (open && e.key === "Escape") { open = false; trigger?.focus(); }
+}} />
+{#if orbit.enabled}
+  <OrbitHome {shown} {selected} {busy} {launch} {memory} {icons} {ready} failed={failed || !!folderState.error} pick={choose} />
+{:else}
+<div class="home">
   <section class="stage">
-    <div class="dock">
-      <div class="dock-info">
-        {#if selected}
-          <h1>{selected.id}</h1>
-          <p class="sub">
-            <span class="tag">{selected.kind}</span>
-            <span>{memory} MB</span>
-            <span>{username}</span>
-            <span>{selected.isolated ? "独立目录" : "共享目录"}</span>
-          </p>
+    <div class="dock page-entry">
+      {#if selected}
+      <div class="dock-info" bind:this={popup} onfocusout={e => {
+        if (e.relatedTarget && !popup?.contains(e.relatedTarget as Node)) open = false;
+      }}>
+        <button class="switch" bind:this={trigger} aria-expanded={open} onclick={() => open = !open} title={`切换版本 · ${selected.id}`}>
+          {#key selected.id}<strong>{selected.id}</strong>{/key}
+          <svg class:open width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+            <path d="m4 11 5-5 5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        {#if open}
+          <div class="rail">
+            <div class="rail-head"><span class="rail-title">快速切换</span><button class="new" onclick={() => goto("/versions")}>全部版本 →</button></div>
+            <div class="rail-list">
+              {#each quick as v (v.id)}
+                <button class="item" title={v.id} class:active={v.id === selected.id} aria-pressed={v.id === selected.id} onclick={() => choose(v.id)}>
+                  <img class="mark" src={resolveIconUrl(icons[v.id] ?? v.icon ?? null,v.channel,v.loaders)} alt="" />
+                  <span class="meta"><strong>{v.id}</strong><small>{v.supported ? v.kind : "不可启动"}</small></span>
+                  <small>{isStarred(gameDir,v.id) ? "★ 置顶" : v.lastStarted ? "最近启动" : ""}</small>
+                </button>
+              {/each}
+            </div>
+          </div>
         {/if}
+        <p class="sub">
+          <span class="tag">{selected.gameVersion} {selected.loaders.join(" / ") || selected.kind}</span>
+          <span>{memory} MB</span><span>{selected.isolated ? "独立目录" : "共享目录"}</span>
+          {#if running.includes(selected.id)}<span class="live">● 运行中</span>{/if}
+        </p>
+        {#if !selected.supported}<p class="reason">{selected.reason || "缺少必要文件，无法启动"}</p>{/if}
       </div>
-
       <div class="dock-actions">
         <button
           class="btn"
@@ -184,18 +181,33 @@
           版本设置
         </button>
         <button
-          class="btn primary"
-          disabled={!selected || busy || (selected ? isLaunching(selected.id) : false)}
+          class="btn primary launch-surface glass-light" use:glassLight
+          disabled={!selected.supported || busy || (selected ? isLaunching(selected.id) : false)}
           onclick={launch}
         >
-          {#if selected}<LaunchFill id={selected.id} />{/if}
-          <span>{selected && isLaunching(selected.id) ? "启动中…" : "启动游戏"}</span>
+          <LaunchFill id={selected.id} />
+          <svg width="15" height="16" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M3 2.8a1.2 1.2 0 0 1 1.8-1l9 5.2a1.2 1.2 0 0 1 0 2l-9 5.2a1.2 1.2 0 0 1-1.8-1Z" fill="currentColor"/>
+          </svg>
+          {#key isLaunching(selected.id)}
+            <span>{isLaunching(selected.id) ? "启动中…" : "启动游戏"}</span>
+          {/key}
         </button>
       </div>
+      {:else if failed || folderState.error}
+        <button class="btn" onclick={() => folderState.error ? loadFolders() : loadVersions()}>读取失败，重新加载</button>
+      {:else if ready}
+        <strong>当前目录还没有游戏版本</strong>
+        <div class="dock-actions">
+          <button class="btn" onclick={() => goto("/versions")}>管理目录</button>
+          <button class="btn primary launch-surface glass-light" use:glassLight onclick={() => goto("/downloads")}>下载游戏</button>
+        </div>
+      {:else}<span>正在读取版本…</span>{/if}
     </div>
   </section>
 </div>
 
+{/if}
 <style>
   .btn.primary {
     position: relative;
@@ -205,70 +217,60 @@
     position: relative;
   }
 
+  .dock-actions .btn {
+    justify-content:center;
+    min-height:42px;
+    border-radius:999px;
+    font-size:14px;
+    padding:0 18px;
+  }
+  .dock-actions .btn.primary {
+    min-width:148px;
+    font-size:16px;
+    font-weight:700;
+    transform:none;
+  }
+  .dock-actions .btn.primary:enabled {
+    background-color:var(--yb-green);
+    border-color:rgb(255 255 255 / .18);
+  }
+  .dock-actions .btn.primary:enabled:hover { background-color:var(--yb-green-bright); }
+  .launch-surface > span { animation: title-in var(--ui-fast) var(--ui-ease); }
+  .launch-surface > svg { position:relative; }
+
   .home {
     position: relative;
     width: 100%;
     height: 100%;
     box-sizing: border-box;
-    display: grid;
-    grid-template-columns: 232px 1fr;
-    gap: 16px;
-    height: 100%;
-    min-height: 440px;
   }
-  /* 收起后版本栏是 display:none，再留两列网格会把舞台挤进 0 宽那一列 */
-  .home.collapsed {
-    display: block;
+  .switch { display:flex; align-items:center; gap:9px; padding:0; color:var(--text); margin-left:auto; }
+  .switch { max-width:100%; }
+  .switch svg { flex:none; color:var(--accent); transition:rotate var(--ui-enter) var(--ui-ease); }
+  .switch svg.open { rotate:180deg; }
+  .switch:focus-visible { outline:2px solid var(--accent); outline-offset:4px; }
+  .switch strong { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .switch:hover,.new,.live,.item>small { color:var(--accent); }
+  .reason { margin:6px 0 0; font-size:12px; color:var(--warn-text); }
+  .item .meta { flex:1; gap:4px; }
+  .item>small { flex:none; font-size:11px; }
+  :global(html:not([data-fx="static"])) .rail {
+    background: color-mix(in srgb, var(--panel-solid) 90%, transparent);
+    backdrop-filter: var(--glass-10);
   }
-
-  .rail.hidden {
-    display: none;
-  }
-
-  /* 版本栏的把手：收起时贴窗口左边，展开时挂在版本栏右边缘，竖直居中。
-     右侧上下各收 8px，斜边形成梯形，像从面板边缘探出来的小舌头。 */
-  .handle {
-    position: absolute;
-    left: 0;
-    top: 50%;
-    z-index: 5;
-    width: 16px;
-    height: 64px;
-    padding: 0;
-    border: none;
-    color: var(--text-dim);
-    background: rgba(18, 22, 30, 0.62);
-    clip-path: polygon(0 0, 100% 8px, 100% calc(100% - 8px), 0 100%);
-    transform: translateY(-50%);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    transition: background 0.15s ease, transform 0.15s ease, color 0.15s ease;
-  }
-  .handle.open {
-    left: 232px;
-  }
-  .handle:hover {
-    background: rgba(34, 42, 54, 0.9);
-    color: var(--text);
-    transform: translateY(-50%) translateX(2px);
-  }
-  .handle:focus-visible {
-    background: rgba(34, 42, 54, 0.9);
-    color: var(--text);
-  }
-
   .rail {
+    position:absolute; bottom:calc(100% + 10px); right:0; z-index:4;
+    width:min(344px,75vw); max-height: min(364px, calc(100vh - 328px));
+    animation:title-in var(--ui-enter) var(--ui-ease);
     display: flex;
     flex-direction: column;
     gap: 8px;
     padding: 10px;
     border-radius: var(--radius-lg);
-    background: rgba(18, 22, 30, 0.42);
+    background: var(--panel-solid);
     border: 1px solid var(--line-soft);
-    backdrop-filter: var(--glass-22-soft);
-    -webkit-backdrop-filter: var(--glass-22-soft);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    box-shadow: var(--shadow-panel), inset 0 1px var(--glint);
+
     overflow: hidden;
   }
   .rail-head {
@@ -300,8 +302,9 @@
     padding: 8px;
     border-radius: var(--radius-sm);
     text-align: left;
-    color: var(--text-dim);
+    color: var(--text-2);
     min-width: 0;
+    transition:background-color var(--ui-fast), color var(--ui-fast);
   }
   .item:hover {
     background: var(--tint-2);
@@ -355,25 +358,56 @@
     height: 100%;
     box-sizing: border-box;
     min-width: 0;
-    padding: 0 2px 2px 0;
+    padding: 0 clamp(18px, 3vw, 44px) clamp(18px, 4vh, 42px) 16px;
   }
   .dock {
+    position:relative;
+    isolation:isolate;
+    max-width:min(100%, 480px);
+    min-width:min(100%, 316px);
+    transform-origin:bottom right;
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    gap: 12px;
-    padding: 14px 16px;
-    border-radius: var(--radius-lg);
-    background: rgba(14, 18, 24, 0.34);
-    border: 1px solid var(--tint-2);
+    gap: 18px;
+    padding: 18px 20px 20px;
+    border-radius: 22px;
+    border: 1px solid var(--line);
+    box-shadow: inset 0 1px var(--glint), var(--shadow-panel);
+  }
+  /* 毛玻璃留在独立底层，让上方菜单可以直接采样壁纸。 */
+  .dock::before {
+    content:"";
+    position:absolute;
+    inset:0;
+    border-radius:21px;
+    pointer-events:none;
+    z-index:-1;
+    background: linear-gradient(155deg, #ffffff10, transparent 58%), rgb(13 20 26 / .66);
     backdrop-filter: var(--glass-18-soft);
-    -webkit-backdrop-filter: var(--glass-18-soft);
+  }
+  :global(html[data-fx="static"]) .dock::before { background:var(--panel-solid); }
+  .tag {
+    font-size:12px;
+    color:var(--accent);
+    background:color-mix(in srgb,var(--accent) 12%,transparent);
+    border-radius:999px;
+    padding:3px 9px;
+    max-width:100%;
+    overflow:hidden;
+    text-overflow:ellipsis;
+    white-space:nowrap;
   }
   .dock-info {
+    max-width:100%;
     min-width: 0;
     text-align: right;
   }
-  .dock-info h1 {
+  @keyframes title-in {
+    from { opacity:0; transform:translateY(5px); }
+  }
+  .switch strong {
+    animation:title-in var(--ui-enter) var(--ui-ease);
     margin: 0;
     font-size: 26px;
     font-weight: 650;
@@ -386,22 +420,19 @@
     align-items: center;
     justify-content: flex-end;
     gap: 10px;
-    margin: 8px 0 0;
-    color: var(--text-dim);
+    margin: 9px 0 0;
+    color: var(--text-2);
     font-size: 13px;
-  }
-  .tag {
-    padding: 2px 8px;
-    border-radius: 6px;
-    background: var(--tint-3);
-    font-size: 12px;
   }
   .dock-actions {
     display: flex;
     justify-content: flex-end;
     gap: 10px;
   }
-  .dock-actions :global(.btn) {
-    min-width: 108px;
+  .dock-actions .btn:not(.primary) { min-width:110px; }
+  @media (max-height: 570px) {
+    .stage { padding-bottom:12px; }
+    .dock { padding:12px 16px; gap:12px; }
+    .rail { max-height:calc(100vh - 310px); }
   }
 </style>

@@ -24,27 +24,22 @@ const API: &str = "https://api.modpacks.ch";
 const DETAIL_THREADS: usize = 8;
 const MAX_LIMIT: u32 = 100;
 
-fn client() -> Result<&'static Client> {
-    static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            crate::proxy::apply(Client::builder())
+fn get_json(url: &str) -> Result<Value> {
+    use crate::proxy::SendVia;
+    static CACHE: crate::proxy::Cache = crate::proxy::Cache::new();
+    let pool = CACHE
+        .get(|| {
+            Client::builder()
                 .user_agent(crate::user_agent())
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(30))
-                .build()
-                .ok()
         })
-        .as_ref()
-        .ok_or_else(|| CoreError::InvalidInput("无法创建 HTTP 客户端".into()))
-}
-
-fn get_json(url: &str) -> Result<Value> {
+        .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
     // 复用的 keep-alive 连接偶尔会被服务端提前关掉，第一次发不出去时立刻重试一次。
     let mut last: Option<String> = None;
     let mut response = None;
     for attempt in 0..2 {
-        match client()?.get(url).send() {
+        match pool.get(url).via(&pool) {
             Ok(item) => {
                 response = Some(item);
                 break;

@@ -1,4 +1,6 @@
 mod caches;
+mod orbit;
+mod glass;
 mod categories;
 mod clipboard_files;
 mod crashreport;
@@ -34,26 +36,15 @@ fn launcher_info(paths: tauri::State<'_, portable::Paths>) -> serde_json::Value 
     })
 }
 
-/// 界面心跳：前端每 5 秒报一次，主进程超过 30 秒收不到就认为 WebView 卡死，
-/// 主动 reload 一次（这几年 Tauri/WebView2 偶发整窗不重绘、点击无响应）。
-static LAST_BEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[tauri::command]
-fn heartbeat() {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|span| span.as_millis() as u64)
-        .unwrap_or(0);
-    LAST_BEAT.store(now, std::sync::atomic::Ordering::Relaxed);
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 退出时拉起的清理器：等主进程退出、WebView2 放锁后删缓存，删完直接返回，
-    // 不建窗口也不进单实例逻辑。
-    let mut args = std::env::args().skip(1);
+    let mode = std::env::args().nth(1);
+    // 兼容旧版退出时拉起的清理器，不再清空 WebView 的持久存储。
+    if mode.as_deref() == Some("--clean-caches") {
+        return;
+    }
     // 提权后的内存优化：只跑一次系统调用就退出，不建窗口、不进单实例逻辑。
-    if args.next().as_deref() == Some("--memory-optimize") {
+    if mode.as_deref() == Some("--memory-optimize") {
         let result = launcher_core::memory::optimize();
         match result {
             Ok(()) => std::process::exit(0),
@@ -63,13 +54,6 @@ pub fn run() {
             }
         }
     }
-    if args.next().as_deref() == Some(caches::CLEAN_FLAG) {
-        if let Some(dir) = args.next() {
-            caches::run_cleaner(std::path::Path::new(&dir));
-        }
-        return;
-    }
-
     // 数据目录要先解析出来：单实例互斥键就是它（同一份数据只许一个进程，
     // 两份 exe 指向不同数据目录时仍可同时开）。
     let paths = match portable::Paths::resolve() {
@@ -79,14 +63,15 @@ pub fn run() {
             return;
         }
     };
-    // 启动器日志按「启动次数」轮转（保留 5 份），要赶在写第一行日志之前。
-    let _ = runlog::rotate_launcher_logs(&paths.log_dir());
-    // 下载源策略是进程级状态：先按设置初始化，后面所有下载路径都按它走。
-    commands::sync_global_strategy(&paths);
     if !single::acquire_or_focus(paths.data_dir()) {
         // 已有实例在跑：上面已经把它拉到前台，这里安静退出。
         return;
     }
+
+    // 启动器日志按「启动次数」轮转（保留 5 份），要赶在写第一行日志之前。
+    let _ = runlog::rotate_launcher_logs(&paths.log_dir());
+    // 下载源策略是进程级状态：先按设置初始化，后面所有下载路径都按它走。
+    commands::sync_global_strategy(&paths);
 
     // 对外请求统一带 `YBUMCL/<启动器版本>`，MCIM 那边按名称登记过这个 UA。
     launcher_core::set_user_agent(format!("YBUMCL/{}", env!("CARGO_PKG_VERSION")));
@@ -98,6 +83,10 @@ pub fn run() {
         .manage(commands::GameRuntime::default())
         .manage(commands::InstallRuntime::default())
         .invoke_handler(tauri::generate_handler![
+            orbit::set_orbit_shape,
+            glass::glass_frame,
+            glass::start_glass,
+            glass::stop_glass,
             launcher_info,
             commands::instance_root,
         commands::list_entries,
@@ -262,12 +251,9 @@ pub fn run() {
             commands::cache_usage,
             commands::clear_cache,
             commands::cleanup_run,
-            heartbeat,
         ])
         .setup(move |app| {
-            // 缓存本该在退出时删；上次是崩溃、强杀还是断电没走到那一步的，
-            // 这里补一次，保证每次启动都从干净状态开始。
-            caches::clear(paths.data_dir());
+            // 界面偏好持久化，实例和网络缓存按各自的键或有效期失效。
             // 每次下载的临时名都带进程号，崩溃或强杀留下的 `.part` 没人再认领，
             // 后台扫一遍（只删一天以前的，别碰正在下的）。
             {
@@ -296,45 +282,6 @@ pub fn run() {
             game_folders::remember_known(&paths);
             // 每条实例的设置现在是实例文件夹里的 `ybmcl.json`，老的整体存储搬过去。
             versions::migrate_store_into_instances(paths.data_dir(), &game_folders::current(&paths));
-
-            // 心跳看门狗：界面连续 30 秒没报到就重绘窗口，避免整窗假死。
-            if let Some(window) = app.get_webview_window("main") {
-                // 初值给「现在」：前端要是启动时就卡住、一次心跳都没报，
-                // 也不能让看门狗因为 last == 0 而永远跳过。
-                let started = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|span| span.as_millis() as u64)
-                    .unwrap_or(0);
-                LAST_BEAT.store(started, std::sync::atomic::Ordering::Relaxed);
-                std::thread::spawn(move || loop {
-                    std::thread::sleep(std::time::Duration::from_secs(10));
-                    let last = LAST_BEAT.load(std::sync::atomic::Ordering::Relaxed);
-                    if last == 0 {
-                        continue;
-                    }
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|span| span.as_millis() as u64)
-                        .unwrap_or(0);
-                    if now.saturating_sub(last) > 30_000 {
-                        // 先把计时推后，避免恢复失败时每 10 秒折腾一次窗口。
-                        LAST_BEAT.store(now, std::sync::atomic::Ordering::Relaxed);
-                        eprintln!("界面心跳超时，尝试重绘窗口");
-                        // 整窗假死时 reload 也没用：渲染进程的主线程卡住，eval 跑不动。
-                        // 手动验证过「最小化再还原」能强制 DWM 重新合成，就是这一下。
-                        let _ = window.minimize();
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                        let _ = window.unminimize();
-                        let _ = window.set_focus();
-                        // 还原后前端还没回暖的话，再补一次 reload；能跑就跑，跑不动也不会更糟。
-                        std::thread::sleep(std::time::Duration::from_millis(1500));
-                        if LAST_BEAT.load(std::sync::atomic::Ordering::Relaxed) == now {
-                            eprintln!("重绘后仍无心跳，reload 页面");
-                            let _ = window.eval("location.reload()");
-                        }
-                    }
-                });
-            }
 
             // 老版本（以及别的启动器）留下的是「版本核心 + 加载器外壳」两层结构，
             // 启动时顺手并成自包含实例。只动 json 和 jar，mods/存档不动。
@@ -408,35 +355,33 @@ pub fn run() {
             // 强制指到 `YBUMCL/webview2`，否则它会写进 %LOCALAPPDATA%，
             // 便携性就破坏了。
             let webview_dir = paths.webview_dir();
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+            let orbit_mode = settings::load(&paths).orbit_mode;
+            let _main = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title(portable::WINDOW_TITLE)
                 .inner_size(1100.0, 720.0)
                 .min_inner_size(960.0, 640.0)
                 .center()
                 .decorations(false)
+                // Windows 的无边框阴影会附带矩形描边。首帧和弹窗期间尚无异形裁剪。
+                .shadow(!orbit_mode)
+                .transparent(true)
                 .data_directory(webview_dir)
                 .build()?;
 
+            #[cfg(windows)]
+            if orbit_mode {
+                orbit::set_frame_policy(_main.hwnd()?.0 as _, true);
+            }
             app.manage(paths);
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    // 退出时把缓存清掉，下次启动等同首次启动。
-    //
-    // 分两处做：
-    // - 这里（进程还在）只删没被 WebView2 占着的（HTTP 缓存、业务缓存的 json）；
-    // - Local Storage 的 LevelDB 这时还锁着，交给退出后拉起的清理器（同一个 exe，
-    //   带 `--clean-caches`）在主进程结束后删。
-    app.run(|handle, event| {
+    app.run(|_, event| {
         if let tauri::RunEvent::Exit = event {
             // 暂停过的半成品不等下次启动，关窗口就删（整合包的 `.ybumcl/modpack` 也在表里）。
             sweep::cleanup_paused_on_exit();
-            if let Some(paths) = handle.try_state::<portable::Paths>() {
-                caches::clear_quick(paths.data_dir());
-                caches::spawn_cleaner(paths.data_dir());
-            }
         }
     });
 }

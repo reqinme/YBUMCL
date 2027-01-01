@@ -14,6 +14,7 @@ export type ErrorInfo = {
   detail?: string;
   /// 决定「打开日志」默认看哪一份：启动类错误看游戏日志，其它看启动器日志。
   source?: ErrorSource;
+  instance?: { id: string; gameDirectory?: string };
 };
 
 type Shown = { id: number; info: ErrorInfo };
@@ -23,9 +24,9 @@ let seq = 0;
 export const errorDialog = $state<{ value: Shown | null }>({ value: null });
 
 /** 弹一个错误弹窗；同一时间只留最新的一条。 */
-export function showError(title: string, message?: string, detail?: string, source: ErrorSource = "launcher") {
+export function showError(title: string, message?: string, detail?: string, source: ErrorSource = "launcher", instance?: ErrorInfo["instance"]) {
   seq += 1;
-  errorDialog.value = { id: seq, info: { title, message, detail, source } };
+  errorDialog.value = { id: seq, info: { title, message, detail, source, instance: instance && { id: instance.id, gameDirectory: instance.gameDirectory } } };
 }
 
 /** 游戏崩了：把规则引擎的结论组织成弹窗文案。 */
@@ -43,7 +44,7 @@ export function showCrash(versionId: string, code: number | null, hits: CrashHit
       return [head, fix, ...evidence].filter(Boolean);
     })
     .join("\n");
-  showError(title, message, detail || undefined, "game");
+  showError(title, message, detail || undefined, "game", { id: versionId });
 }
 
 /** 关掉错误弹窗。 */

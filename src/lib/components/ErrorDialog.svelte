@@ -27,25 +27,37 @@
   /// 启动类错误看游戏日志，其余看启动器日志。
   function openLogs() {
     const tab = info?.source === "game" ? "game" : "launcher";
+    const params = new URLSearchParams({ tab });
+    if (info?.instance) params.set("version", info.instance.id);
     closeError();
-    void goto(`/logs?tab=${tab}`);
+    void goto(`/logs?${params}`);
   }
 
   async function exportReport() {
     if (!info || busy) return;
     busy = true;
     try {
-      const launcher = await api.info().catch(() => null);
+      const report = info;
+      const instance = report.instance;
+      let gameDir = instance?.gameDirectory ?? null;
+      if (report.source === "game" && !gameDir) {
+        if (instance) {
+          const list = await api.listVersions().catch(() => []);
+          gameDir = list.find(v => v.id === instance.id)?.gameDirectory ?? null;
+        } else {
+          gameDir = await api.defaultGameDir().catch(() => null);
+        }
+      }
       const path = await api.exportErrorReport({
-        title: info.title,
-        message: info.message ?? "",
-        detail: info.detail ?? "",
-        source: info.source ?? "launcher",
-        gameDir: launcher?.gameDir ?? null
+        title: report.title,
+        message: report.message ?? "",
+        detail: report.detail ?? "",
+        source: report.source ?? "launcher",
+        gameDir
       });
       if (path) {
         announce("错误报告已导出");
-        closeError();
+        if (info === report) closeError();
       }
     } catch (error) {
       announce(`导出失败：${String(error)}`);

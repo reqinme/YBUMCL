@@ -33,7 +33,7 @@
 {#if open}
   <div class="mask" role="presentation" onclick={oncancel} onkeydown={() => {}}>
     <div
-      class="dialog"
+      class="dialog glass-dialog"
       role="dialog"
       aria-modal="true"
       tabindex="-1"
@@ -67,8 +67,7 @@
     padding: 16px 18px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border-strong);
-    background: var(--panel-solid);
-    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+
   }
   .dialog p {
     margin: 0;
