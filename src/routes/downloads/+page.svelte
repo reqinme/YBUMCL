@@ -5,6 +5,8 @@
   import { newestFirst, planMods, type Catalog } from "$lib/mod-plan";
   import type { RefDetail } from "$lib/api";
   import { trackPack, untrackPack } from "$lib/pack-live";
+  import { resourceDir, runtimePath, selectTarget } from "$lib/resource-target";
+  import { onVersionsChanged } from "$lib/api";
   import { onMount, onDestroy, tick } from "svelte";
   import { registerDetailBack } from "$lib/page-history.svelte";
   import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -315,20 +317,35 @@
     return `${(bytes / 1024 ** index).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
   }
 
+  let targetSeq = 0;
+  async function refreshTargets() {
+    const seq = ++targetSeq;
+    try {
+      const dir = await api.defaultGameDir();
+      if (seq !== targetSeq) return;
+      if (gameDir && gameDir !== dir) {
+        instances = [];
+        gameDir = "";
+      }
+      const list = await api.listVersions();
+      if (seq !== targetSeq) return;
+      gameDir = dir;
+      instances = list;
+    } catch (e) {
+      if (seq === targetSeq) showError("读取本地实例失败", "请检查游戏目录后刷新清单。", String(e));
+    }
+  }
+
   async function loadManifest(force = false) {
     loading = true;
     try {
       settings = await api.loadSettings().catch(() => null);
       if (!orbit.enabled) setBallColor(settings?.installBallColor);
-          const [cached, dir] = await Promise.all([
-        cachedManifest(strategy, force),
-        api.defaultGameDir()
-      ]);
+      if (force) void refreshTargets();
+      const cached = await cachedManifest(strategy, force);
       const manifest = cached.value;
       manifestAgeMs = cached.ageMs;
       versions = manifest.versions;
-      gameDir = dir;
-      instances = await api.listVersions().catch(() => []);
       // 打开页面不预选任何版本，右侧保持占位；只有用户点列表才选中。
       // 刷新清单后如果选中的版本没了，就退回占位状态。
       const kept = selected;
@@ -666,6 +683,10 @@
   /// 一次安装请求的参数快照：「继续」要拿它原样重跑，不能读界面上的当前选择
   /// （那会儿用户可能已经换了版本或加载器）。
   type InstallPlan = {
+    gameDir: string;
+    strategy: DownloadStrategy;
+    threads: number;
+    cleanroomMods: ChosenExtra[];
     name: string;
     gameVersion: string;
     loaders: InstanceLoader[];
@@ -703,6 +724,7 @@
       return;
     }
     const plan: InstallPlan = {
+      gameDir, strategy, threads, cleanroomMods: chosenExtras(),
       name,
       gameVersion: selected.id,
       loaders: chosen.map(
@@ -721,7 +743,7 @@
   async function runInstall(taskId: number) {
     const plan = plans.get(taskId);
     if (!plan) return;
-    const { name } = plan;
+    const { name, gameDir, strategy, threads } = plan;
     if (installTaskId !== taskId) resumeTask(taskId);
     installTaskId = taskId;
     activeInstalls = [...activeInstalls.filter((id) => id !== taskId), taskId];
@@ -755,7 +777,7 @@
                 javaPath: plan.javaPath,
                 strategy,
                 threads,
-                cleanroomMods: chosenExtras()
+                cleanroomMods: plan.cleanroomMods
               },
               taskId
             );
@@ -1285,15 +1307,10 @@
     return instances.filter((instance) => canHold(instance, kind));
   }
 
-  /// 记住的实例可能已经被删、或不再隔离：那样就当默认。
-  function chosenInstance(kind: Category): string {
-    const folder = dirFolderKey();
-    const picked = dirPicks[folder]?.[kind] ?? "";
-    if (!picked) return "";
-    return holdable(kind).some((instance) => instance.id === picked) ? picked : "";
-  }
+  let origin = $state<{ kind: Category; id: string } | null>(null);
 
   function setDirPick(kind: Category, value: string): void {
+    if (origin?.kind === kind) origin = null;
     const folder = dirFolderKey();
     if (!folder) return;
     const picks = { ...(dirPicks[folder] ?? {}) };
@@ -1330,8 +1347,7 @@
 
   const downloadTarget = $derived.by(() => {
     const saved = dirPicks[dirFolderKey()]?.[cat];
-    if (saved === "@downloads") return "";
-    return chosenInstance(cat) || holdable(cat).find(item => item.id === currentId(gameDir))?.id || "";
+    return selectTarget(holdable(cat), origin?.kind === cat ? origin.id : undefined, saved, currentId(gameDir));
   });
   const targetInstance = $derived(instances.find(item => item.id === downloadTarget));
   const targetLoader = $derived(targetInstance?.loaders.find(name =>
@@ -1355,25 +1371,11 @@
   function targetFor(version: FileVersion): string {
     if (!gameDir) return "";
     const hit = cat === "packs" ? null : instanceFor(version);
-    if (!hit) return `${gameDir}\\downloads`;
-    const sub = CONTENT_SUB[cat] ?? "";
-    return `${hit.gameDirectory || gameDir + "\\versions\\" + hit.id}\\${sub}`;
+    return resourceDir(gameDir, hit ?? undefined, hit ? CONTENT_SUB[cat] ?? "" : "downloads");
   }
 
-  function targetDir(kind: Category, pick = chosenInstance(kind)): string {
-    if (!gameDir) return "";
-    if (!pick) return gameDir + "\\" + "downloads";
-    const root = gameDir + "\\" + "versions" + "\\" + pick;
-    const sub = CONTENT_SUB[kind] ?? "";
-    return sub ? root + "\\" + sub : root;
-  }
-
-  /// 世界解压进哪：选了实例就进它的 saves，没选（或实例没隔离）就进游戏根 saves。
   function worldSaveDir(): string {
-    const pick = downloadTarget;
-    const instance = pick ? instances.find((item) => item.id === pick) : undefined;
-    const root = instance && instance.isolated ? gameDir + "\\" + "versions" + "\\" + instance.id : gameDir;
-    return gameDir ? root + "\\" + "saves" : "";
+    return resourceDir(gameDir, targetInstance, "saves");
   }
 
   /// 下拉选项：第一项是默认，之后是能装这一类内容的实例。
@@ -1408,8 +1410,14 @@
 
   /// 换落点时先建目录：目录不存在的话 Windows 会忽略对话框的起始位置。
   async function prepareDir(path: string): Promise<string> {
-    if (path) await api.ensureDir(path).catch(() => {});
-    return path;
+    if (!path) return "";
+    try {
+      await api.ensureDir(path);
+      return path;
+    } catch (e) {
+      showError("无法创建下载目录", path, String(e));
+      return "";
+    }
   }
 
   /// 清单里**正式版**的顺序（新的在前）当作排序轴——预览版/快照夹在中间会把区间切碎。
@@ -2360,7 +2368,7 @@
   /// 已装 modid 只在第一次用到时读一次。
   let scannedDirectory = "";
   async function ensureInstalledMods() {
-    const directory = targetInstance?.gameDirectory;
+    const directory = runtimePath(targetInstance);
     if (!directory || cat !== "mods") {
       depInstalled = [];
       scannedDirectory = "";
@@ -2368,7 +2376,7 @@
     }
     if (directory === scannedDirectory && depInstalled.length) return;
     const ids = await api.installedModIds(gameDir, directory).catch(() => []);
-    if (directory === targetInstance?.gameDirectory) {
+    if (directory === runtimePath(targetInstance)) {
       scannedDirectory = directory;
       depInstalled = ids;
     }
@@ -2797,6 +2805,7 @@
       return null;
     }
     const dir = await prepareDir(dest);
+    if (!dir) return null;
     if ((cat !== "packs" && instanceFor(version)) || settings?.askSaveLocation === false) return dir;
     const picked = await saveDialog({
       defaultPath: dir ? `${dir}\\${version.fileName}` : version.fileName,
@@ -2817,7 +2826,7 @@
     const task = submitTask(title, dir, async () => {
       const written = await api.modrinthDownload(
         version.fileUrl, dir, version.fileName, project?.slug, project?.title,
-        format, task.id, version.fileSize
+        format, task.id, version.fileSize, version.fileSha1
       );
       depInstalled = [];
       return { note: "已保存 " + baseName(written), output: { path: written, kind: "file" as const } };
@@ -2838,7 +2847,8 @@
   async function planRequired(project:MrProject, version:MrVersion, current:()=>boolean) {
     const root = project.id;
     const target = instanceFor(version);
-    const installed = target?.gameDirectory ? await api.listMods(gameDir,target.gameDirectory) : [];
+    const directory = runtimePath(target ?? undefined);
+    const installed = directory ? await api.listMods(gameDir, directory) : [];
     const catalogs = new Map<string,Catalog>([[root,{files:[version]}]]);
     const source = isCurseForge(project) ? "curseforge" : "modrinth";
     const getVersions = source === "curseforge" ? api.curseforgeVersions : api.modrinthVersions;
@@ -2956,7 +2966,7 @@
   async function mrDownload(version: MrVersion, fromDependency = false, forcedDir?: string) {
     if (fromDependency) {
       const dir = await prepareDir(forcedDir ?? targetFor(version));
-      downloadInto(version, dir, true);
+      if (dir) downloadInto(version, dir, true);
       return;
     }
     await requestDownload(version);
@@ -3682,6 +3692,15 @@
     tagOpen = false;
   }
 
+  onMount(() => {
+    const stop = onVersionsChanged(() => void refreshTargets()).catch(() => null);
+    void refreshTargets();
+    return () => {
+      targetSeq++;
+      void stop.then(unsubscribe => unsubscribe?.());
+    };
+  });
+
   onMount(async () => {
     window.addEventListener("keydown", onEscape, true);
     document.addEventListener("pointerdown", onDocPointer);
@@ -3723,6 +3742,8 @@
         packs: "packs"
       };
       const kindCat: Category = kindMap[wanted] ?? "mods";
+      const instance = page.url.searchParams.get("instance");
+      if (instance) origin = { kind: kindCat, id: instance };
       cat = kindCat;
       // 实例页带过来的上下文：游戏版本 / 加载器只用来收窄筛选，搜索词永远是显示名。
       const presetGame = page.url.searchParams.get("mc") ?? "";
@@ -3892,10 +3913,7 @@
         <span>{cat === "worlds" ? "存档位置" : "下载到"}</span>
         <Dropdown label="目标实例" value={downloadTarget}
           options={cat === "worlds" ? [{value:"", label:"共享存档"}, ...dirOptions.slice(1)] : dirOptions}
-          onchange={(value) => {
-            setDirPick(cat, value || "@downloads");
-            depInstalled = [];
-          }}/>
+          onchange={changeTarget}/>
       </div>
       {#if targetInstance?.gameVersion && !mrProject}
         <button class="btn match" onclick={matchTarget} title="按目标实例筛选兼容资源">

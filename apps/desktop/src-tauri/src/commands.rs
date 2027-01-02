@@ -2240,6 +2240,9 @@ pub fn sync_global_strategy(paths: &crate::portable::Paths) -> launcher_core::do
     let global = crate::settings::load(paths);
     let strategy = strategy_of(global.download_strategy.as_deref());
     launcher_core::download::set_strategy(strategy);
+    launcher_core::download::configure_acceleration(
+        &global.acceleration, global.reuse_game_folders.then(|| paths.cache_dir().join("resources")),
+    );
     launcher_core::download::set_http2(global.use_http2);
     launcher_core::download::set_speed_limit(launcher_core::download::tier_limit(
         global.download_speed,
@@ -3520,12 +3523,18 @@ pub async fn fetch_icon(paths: State<'_, Paths>, url: String) -> Result<Option<S
     Ok(icon)
 }
 
-/// 把 Modrinth 的文件下到指定目录。
+/// 返回本次启动的传输统计，不包含文件名和下载地址。
+#[tauri::command]
+pub fn download_stats() -> serde_json::Value {
+    launcher_core::download::download_stats()
+}
+
 #[tauri::command]
 pub async fn modrinth_download(
     app: AppHandle,
     task_id: Option<u32>,
     file_size: Option<u64>,
+    file_sha1: Option<String>,
     url: String,
     dir: String,
     file_name: String,
@@ -3551,8 +3560,8 @@ pub async fn modrinth_download(
         let target = std::path::Path::new(&dir).join(safe);
         let token = download_token(id);
         let result = tauri::async_runtime::spawn_blocking(move || {
-            let transfer = launcher_core::download::fetch_pack_archive(
-                &url, &target, file_size.filter(|size| *size > 0), &token,
+            let transfer = launcher_core::download::fetch_resource(
+                &url, &target, file_size.filter(|size| *size > 0), file_sha1, &token,
                 |progress| {
                     let _ = app.emit("download-progress", serde_json::json!({
                         "id": id, "received": progress.bytes,
@@ -4631,6 +4640,9 @@ pub fn save_settings(
 ) -> Result<crate::settings::Settings, String> {
     let saved = crate::settings::save(&paths, settings)?;
     launcher_core::download::set_strategy(strategy_of(saved.download_strategy.as_deref()));
+    launcher_core::download::configure_acceleration(
+        &saved.acceleration, saved.reuse_game_folders.then(|| paths.cache_dir().join("resources")),
+    );
     launcher_core::download::set_http2(saved.use_http2);
     launcher_core::download::set_speed_limit(launcher_core::download::tier_limit(
         saved.download_speed,

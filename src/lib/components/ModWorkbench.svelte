@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { resourceDir, runtimePath } from "$lib/resource-target";
   import { flip } from "svelte/animate";
   import { motionEnabled } from "$lib/fx";
   import { launchInstallFlight } from "$lib/install-flight.svelte";
@@ -44,7 +45,7 @@
   onDestroy(() => { alive = false; });
 
   $effect(() => {
-    const directory = target?.gameDirectory;
+    const directory = runtimePath(target);
     if (!directory || !gameDir) return;
     scanning = true;
     void api.listMods(gameDir, directory)
@@ -69,7 +70,7 @@
   const recommended = $derived(plan.recommended.get(current));
   const pin = $derived(plan.pins.get(current));
   const currentProblem = $derived(plan.problems.get(current));
-  const destination = $derived(target?.gameDirectory ? target.gameDirectory + "\\mods" : gameDir + "\\downloads");
+  const destination = $derived(resourceDir(gameDir, target, target ? "mods" : "downloads"));
   const remaining = $derived(plan.downloads.filter(([, file]) => !submitted.has(file.id)));
   const total = $derived(remaining.reduce((sum, [,file]) => sum + file.fileSize, 0));
   const ready = $derived(!!root && !!gameDir && !loading && !scanning && !plan.pending.length && !plan.problems.size);

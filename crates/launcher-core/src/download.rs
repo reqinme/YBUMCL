@@ -27,6 +27,10 @@ use std::{
 };
 use thiserror::Error;
 
+mod acceleration;
+mod ranges;
+pub use acceleration::{configure_acceleration, download_stats};
+
 const FABRIC_META: &str = "https://meta.fabricmc.net/v2/versions/loader";
 /// 同一份 Fabric 目录的国内镜像（直接 200 返回 JSON，不是 302）。
 const FABRIC_META_BMCLAPI: &str = "https://bmclapi2.bangbang93.com/fabric-meta/v2/versions/loader";
@@ -230,23 +234,25 @@ impl Budget {
 
     fn available(&self) -> usize {
         let used = self.used.lock().map(|n| *n).unwrap_or(self.total);
-        self.total.saturating_sub(used)
+        self.total.min(acceleration::limits().0).saturating_sub(used)
     }
 
     /// 阻塞等一个空位：每个下载文件的第一个连接用这个。
-    fn acquire(&self) -> Permit<'_> {
+    fn acquire(&self, cancel: &CancellationToken) -> Result<Permit<'_>> {
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        while *used >= self.total {
-            used = self.cv.wait(used).unwrap_or_else(|e| e.into_inner());
+        while *used >= self.total.min(acceleration::limits().0) {
+            cancel.check()?;
+            used = self.cv.wait_timeout(used, Duration::from_millis(150))
+                .unwrap_or_else(|e| e.into_inner()).0;
         }
         *used += 1;
-        Permit { budget: self }
+        Ok(Permit { budget: self })
     }
 
     /// 分段时用：拿不到就不切了，退回单流，不阻塞。
     fn try_acquire(&self) -> Option<Permit<'_>> {
         let mut used = self.used.lock().ok()?;
-        if *used >= self.total {
+        if *used >= self.total.min(acceleration::limits().0) {
             return None;
         }
         *used += 1;
@@ -870,6 +876,7 @@ impl Http {
             // BMCLAPI 短窗口限流 10 次，分段并发容易撞上 429；它给了 Retry-After，等够再来一次。
             if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 host_throttled(target.as_str());
+                acceleration::penalize(target.as_str());
             }
             if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt == 0 {
                 let seconds = response
@@ -924,7 +931,12 @@ impl Http {
 
 /// 建一个 reqwest 客户端：TLS 版本、IPv4 优先、连接池这些参数所有链路共用。
 fn build_client(timeout: Option<Duration>, http1: bool) -> Result<Pool> {
-    Pool::new(|| client_builder(timeout, http1)).map_err(|e| DownloadError::Network(e.to_string()))
+    // 配置更改时 proxy::Cache 自动重建，任务间只共享连接，不共享取消和进度。
+    static POOLS: [crate::proxy::Cache; 4] = [const { crate::proxy::Cache::new() }; 4];
+    let slot = usize::from(timeout.is_some()) * 2 + usize::from(http1);
+    POOLS[slot]
+        .get(|| client_builder(timeout, http1))
+        .map_err(|e| DownloadError::Network(e.to_string()))
 }
 fn client_builder(timeout: Option<Duration>, http1: bool) -> reqwest::blocking::ClientBuilder {
     let mut builder = Client::builder()
@@ -1306,6 +1318,10 @@ impl Http {
                 all.sort_by(|a, b| score(b.0).total_cmp(&score(a.0)));
             }
         }
+        if matches!(self.strategy, DownloadStrategy::Sequential | DownloadStrategy::Race) {
+            let index = acceleration::preferred(&all.iter().map(|(_, u)| u.host_str().unwrap_or("")).collect::<Vec<_>>());
+            all.swap(0, index);
+        }
         Ok(all)
     }
     /// 原版 client/server jar 的镜像地址：`/version/<版本号>/client`。
@@ -1416,7 +1432,7 @@ impl Http {
         let mut last = DownloadError::Network("no download source available".into());
         for candidate in self.candidates(url)? {
             match self.request(candidate.as_str(), None) {
-                Ok((response, _)) => return Ok(Box::new(response)),
+                Ok((response, _)) => return Ok(Box::new(acceleration::Meter::new(response, candidate.as_str()))),
                 Err(error) => last = error,
             }
         }
@@ -1440,7 +1456,7 @@ impl Source for Http {
         let mut last = DownloadError::Network("no download source available".into());
         for candidate in self.candidates(url)? {
             match self.request(candidate.as_str(), Some(offset)) {
-                Ok((response, partial)) => return Ok((Box::new(response), partial)),
+                Ok((response, partial)) => return Ok((Box::new(acceleration::Meter::new(response, candidate.as_str())), partial)),
                 Err(error) => last = error,
             }
         }
@@ -1453,6 +1469,11 @@ impl Source for Http {
         let Ok(parsed) = trusted_url(url) else {
             return;
         };
+        if self.strategy == DownloadStrategy::Sequential {
+            if let Ok(current) = self.preferred_url(url) {
+                acceleration::penalize(current.as_str());
+            }
+        }
         let key = family(&parsed);
         let Ok(mut rank) = self.rank.lock() else {
             return;
@@ -1521,6 +1542,17 @@ pub fn fetch_pack_archive(
     cancel: &CancellationToken,
     progress: impl Fn(&BatchProgress) + Sync,
 ) -> Result<()> {
+    fetch_resource(url, dest, size, None, cancel, progress)
+}
+
+pub fn fetch_resource(
+    url: &str,
+    dest: &Path,
+    size: Option<u64>,
+    hash: Option<String>,
+    cancel: &CancellationToken,
+    progress: impl Fn(&BatchProgress) + Sync,
+) -> Result<()> {
     let mut urls = vec![url.to_owned()];
     if let Some(mirror) = mirror_url(url) {
         if mirror != url {
@@ -1531,6 +1563,13 @@ pub fn fetch_pack_archive(
     // 再去下，否则 `chunk_ranges` 因为缺 size 只能单流跑（45 MB 的包能差十倍速度）。
     let size = match size {
         Some(size) => Some(size),
+        None if hash
+            .as_deref()
+            .and_then(acceleration::cached)
+            .is_some_and(|path| path.is_file()) =>
+        {
+            None
+        }
         None => Http::new(strategy())
             .ok()
             .and_then(|http| http.probe_size(url).ok().flatten()),
@@ -1539,7 +1578,7 @@ pub fn fetch_pack_archive(
         urls,
         dest: dest.to_path_buf(),
         size,
-        sha1: None,
+        sha1: hash,
     };
     let (_, failed) = fetch_files_to(
         &[job],
@@ -2064,7 +2103,7 @@ pub fn fetch_files_to(
     // 线程数由设置决定（1–256，实际 2–257，默认 65）；比文件数多没意义。
     let workers = threads.clamp(1, 257).min(total).max(1);
     // 真正同时在跑的连接数另设上限：线程再多，连接也只放这么多。
-    let budget = Budget::new(MAX_LIVE_CONNECTIONS);
+    let budget = acceleration::global();
     let health = Health::new(workers);
 
     // 一个文件里每读 64 KB 都会回调一次，全量转发会把 IPC 打爆；
@@ -2242,10 +2281,27 @@ fn fetch_job(
     strategy: DownloadStrategy,
     tick: impl Fn() + Sync,
 ) -> Result<()> {
+    let hash = job.sha1.as_deref().filter(|h| acceleration::digest(h));
+    let cache = hash.and_then(acceleration::cached);
+    let dest_lock = acceleration::lock_for(&job.dest);
+    let _dest_guard = crate::base::wait_lock(&dest_lock, cancel)?;
+    let lock = cache
+        .as_deref()
+        .filter(|path| *path != job.dest)
+        .map(acceleration::cache_lock);
+    let _guard = lock
+        .as_ref()
+        .map(|l| crate::base::wait_lock(l, cancel))
+        .transpose()?;
+    cancel.check()?;
     // 已经有这个文件、而且 SHA1 对得上就直接跳过：重装整合包、断线重来都靠它省时间
     // （PCL 的 FileChecker 也是这个思路）。
     if let Some(expected) = job.sha1.as_deref() {
-        if job.dest.is_file() {
+        if job.dest.is_file()
+            && job
+                .size
+                .is_none_or(|n| fs::metadata(&job.dest).is_ok_and(|m| m.len() == n))
+        {
             if let Ok(actual) = file_sha1(&job.dest) {
                 if actual.eq_ignore_ascii_case(expected) {
                     if let Some(size) = job.size {
@@ -2255,6 +2311,16 @@ fn fetch_job(
                     return Ok(());
                 }
             }
+        }
+    }
+    if let (Some(path), Some(hash)) = (&cache, hash) {
+        if path.is_file() {
+            if let Ok(n) = acceleration::copy_verified(path, &job.dest, hash, job.size, cancel) {
+                bytes.fetch_add(n, Ordering::Relaxed);
+                tick();
+                return Ok(());
+            }
+            cancel.check()?;
         }
     }
     // 不再整文件竞速：那等于把每个大文件下两遍（96 MB 的整合包 = 192 MB 流量），
@@ -2274,14 +2340,34 @@ fn fetch_job(
             Some("mod.mcimirror.top" | MIRROR_HOST)
         )
     });
+    let auto = matches!(
+        strategy,
+        DownloadStrategy::Sequential | DownloadStrategy::Race
+    );
+    if auto && urls.len() > 1 {
+        let hosts: Vec<_> = urls
+            .iter()
+            .map(|u| host_of(u).unwrap_or_default())
+            .collect();
+        let best = acceleration::preferred(&hosts.iter().map(String::as_str).collect::<Vec<_>>());
+        urls.swap(0, best);
+    }
     let mut last: Option<DownloadError> = None;
-    for url in &urls {
+    for (index, url) in urls.iter().enumerate() {
         if !health.usable(url) {
             continue;
         }
+        // 先校验临时文件，避免坏镜像覆盖已存在的用户文件。
+        let staged = acceleration::Temp(part_path(&job.dest));
+        let alternates = if auto && hash.is_some() {
+            &urls[index + 1..]
+        } else {
+            &[]
+        };
         match download_to(
             url,
-            &job.dest,
+            alternates,
+            &staged.0,
             job.size,
             cancel,
             source,
@@ -2292,19 +2378,34 @@ fn fetch_job(
         ) {
             Ok(()) => {
                 if let Some(expected) = job.sha1.as_deref() {
-                    match file_sha1(&job.dest) {
+                    match file_sha1(&staged.0) {
                         Ok(actual) if actual.eq_ignore_ascii_case(expected) => {}
                         Ok(actual) => {
-                            discard(&job.dest);
+                            if let Ok(meta) = staged.0.metadata() {
+                                bytes.fetch_sub(meta.len(), Ordering::Relaxed);
+                            }
+                            acceleration::penalize(url);
                             last = Some(DownloadError::Integrity(format!(
                                 "{name}: 校验不通过（期望 {expected}，实际 {actual}）"
                             )));
                             continue;
                         }
                         Err(error) => {
-                            discard(&job.dest);
                             last = Some(error);
                             continue;
+                        }
+                    }
+                }
+                cancel.check()?;
+                fs::rename(&staged.0, &job.dest).map_err(|e| io_error(&job.dest, e))?;
+                if let Some(path) = &cache {
+                    if let Some(dir) = path.parent() {
+                        let tmp = acceleration::Temp(part_path(path));
+                        if fs::create_dir_all(dir).is_ok()
+                            && fs::copy(&job.dest, &tmp.0).is_ok()
+                            && fs::rename(&tmp.0, path).is_ok()
+                        {
+                            acceleration::trim(dir);
                         }
                     }
                 }
@@ -2312,6 +2413,9 @@ fn fetch_job(
             }
             Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
             Err(error) => {
+                if matches!(error, DownloadError::Network(_) | DownloadError::Slow(_)) {
+                    acceleration::penalize(url);
+                }
                 health.failed(url, &error);
                 last = Some(error);
             }
@@ -2320,12 +2424,10 @@ fn fetch_job(
     Err(last.unwrap_or_else(|| DownloadError::Network(format!("{name}: 没有可用的下载地址"))))
 }
 
-/// 单个整合包文件：边读边写到目标文件，只设读超时，网络错误重试几次。
-///
-/// 不用 `fetch_into_part` 那套：它的「太慢就换源」判定按单连接速率算，
-/// 而整合包是十几个连接分带宽，单连接天然只有十来 KB/s，会一直误判。
+/// 可校验的任务才允许多源分段。首选线路持续过慢且备用线路实测更快时提前交接。
 fn download_to(
     url: &str,
+    alternates: &[String],
     dest: &Path,
     size: Option<u64>,
     cancel: &CancellationToken,
@@ -2336,11 +2438,14 @@ fn download_to(
     tick: impl Fn() + Sync,
 ) -> Result<()> {
     // 一个文件至少占一个连接名额；256 个 worker 在这里排队，而不是一拥而上。
-    let _permit = budget.acquire();
+    let _permit = budget.acquire(cancel)?;
+    cancel.check()?;
     // 大文件先走 Range 分块；服务器不支持分段或失败就退回单流。
     // 整批速度已经到下限（PCL 的 Low）时不再分块：多开连接只是抢同一条带宽。
     if !source.saturated() {
-        match fetch_chunked_to(url, dest, size, cancel, source, bytes, budget, speed, &tick) {
+        match ranges::fetch_chunked_to(
+            url, alternates, dest, size, cancel, source, bytes, budget, speed, &tick,
+        ) {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
@@ -2349,28 +2454,32 @@ fn download_to(
             }
         }
     }
-    let timeout = transfer_timeout(size);
-    let part = part_path(dest);
+    let timeout = if !alternates.is_empty() && speed_limit() == 0 {
+        transfer_timeout(size).min(Duration::from_secs(45 + size.unwrap_or(0) / 131_072))
+    } else {
+        transfer_timeout(size)
+    };
+    // 分段失败留下的内容不连续，不能作为续传前缀。
+    if dest.exists() {
+        fs::remove_file(dest).map_err(|e| io_error(dest, e))?;
+    }
+    let part = dest;
+    let _host = host_gate(url);
     let mut attempt = 0u32;
     loop {
+        cancel.check()?;
         attempt += 1;
-        match stream_to(url, &part, size, cancel, source, bytes, timeout, &tick) {
-            Ok(()) => {
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent).map_err(|e| DownloadError::Core(io_error(parent, e)))?;
-                }
-                return fs::rename(&part, dest).map_err(|e| {
-                    DownloadError::Invalid(format!(
-                        "写入 {} 失败：{e}",
-                        dest.display()
-                    ))
-                });
-            }
+        match stream_to(
+            url, alternates, part, size, cancel, source, bytes, timeout, &tick,
+        ) {
+            Ok(()) => return Ok(()),
             Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
             Err(error) => {
                 let network = matches!(error, DownloadError::Network(_));
-                if !network || attempt >= MAX_ATTEMPTS {
-                    let _ = fs::remove_file(&part);
+                if !network || !alternates.is_empty() || attempt >= MAX_ATTEMPTS {
+                    if let Ok(meta) = part.metadata() {
+                        bytes.fetch_sub(meta.len(), Ordering::Relaxed);
+                    }
                     return Err(error);
                 }
                 thread::sleep(Duration::from_millis(500u64 << (attempt - 1).min(3)));
@@ -2386,19 +2495,6 @@ const CHUNK_RACERS: usize = 2;
 ///
 /// 小于阈值返回空（表示不要分块）；块数按 `CHUNK_MIN_PART` 折算并夹在
 /// `CHUNK_MIN_PARTS`..`CHUNK_MAX_PARTS`，末块一定以 `size - 1` 结束。
-/// 自适应分段的最小文件（更小的文件单流更快，握手比传输还贵）。
-const ADAPT_MIN_FILE: u64 = 4 * 1024 * 1024;
-/// 一段至少这么长才值得再切。
-const ADAPT_MIN_PIECE: u64 = 2 * 1024 * 1024;
-/// 一个文件最多开几条线程。
-const ADAPT_MAX_PIECES: usize = 8;
-/// 每次 Range 请求的跨度：管理器收回段尾最多滞后这么多字节。
-const ADAPT_REQUEST: u64 = 4 * 1024 * 1024;
-/// 管理器的采样间隔。
-const ADAPT_INTERVAL: Duration = Duration::from_millis(300);
-/// 速度下限：低于它才考虑加线程。
-const ADAPT_FLOOR: u64 = 1024 * 1024;
-
 pub(crate) fn plan_chunks(size: u64) -> Vec<(u64, u64)> {
     if size < CHUNK_MIN_FILE {
         return Vec::new();
@@ -2415,76 +2511,6 @@ pub(crate) fn plan_chunks(size: u64) -> Vec<(u64, u64)> {
     chunks
 }
 
-/// 下载一个闭区间到 `path`，长度必须正好是 `end - start + 1`。
-fn span_to(
-    source: &Http,
-    url: &str,
-    start: u64,
-    end: u64,
-    path: &Path,
-    cancel: &CancellationToken,
-    bytes: &AtomicU64,
-    tick: &(impl Fn() + Sync),
-) -> Result<u64> {
-    let mut counted = 0u64;
-    let outcome = (|| -> Result<u64> {
-        let (mut response, partial) = source.request_span(url, start, end)?;
-        if !partial {
-            return Err(DownloadError::Invalid(format!(
-                "{url}: 服务器不支持分段下载"
-            )));
-        }
-        let mut file = File::create(path)
-            .map_err(|e| DownloadError::Invalid(format!("写入 {} 失败：{e}", path.display())))?;
-        let want = end - start + 1;
-        let mut chunk = [0u8; 262144];
-        let mut written = 0u64;
-        loop {
-            cancel.check()?;
-            let read = response
-                .read(&mut chunk)
-                .map_err(|e| DownloadError::Network(e.to_string()))?;
-            if read == 0 {
-                break;
-            }
-            source.throttle(read as u64);
-            written += read as u64;
-            if written > want {
-                return Err(DownloadError::Integrity(url.to_owned()));
-            }
-            file.write_all(&chunk[..read])
-                .map_err(|e| DownloadError::Invalid(format!("写入 {} 失败：{e}", path.display())))?;
-            // 边下边记账：以前要等整段结束才 count，几十 MB 的分段下载中途进度条不动。
-            counted += read as u64;
-            bytes.fetch_add(read as u64, Ordering::Relaxed);
-            tick();
-        }
-        file.flush()
-            .map_err(|e| DownloadError::Invalid(format!("写入 {} 失败：{e}", path.display())))?;
-        if written != want {
-            return Err(DownloadError::Network(format!(
-                "{url}: 分段只收到 {written}/{want} 字节"
-            )));
-        }
-        Ok(written)
-    })();
-    if outcome.is_err() && counted > 0 {
-        // 这一段没成，把刚记的字节退回去，免得进度条冲过 100% 或虚高。
-        bytes.fetch_sub(counted, Ordering::Relaxed);
-    }
-    outcome
-}
-
-/// 分块临时文件：`<part>.c{块号}r{路号}`，成功后逐个删掉。
-fn chunk_temp(part: &Path, index: usize, racer: usize) -> PathBuf {
-    let name = match part.file_name().and_then(|name| name.to_str()) {
-        Some(name) => format!("{name}.c{index}r{racer}"),
-        None => format!("chunk.c{index}r{racer}"),
-    };
-    part.with_file_name(name)
-}
-
-/// 把一个闭区间读进内存（打包这类「不落盘」的调用用）。
 /// 每台主机允许的同时连接数由「慢启动 + 撞 429 折半」自己找出来：
 ///
 /// - 起手 4 条，每传满 4 MiB 加 1 条，冷却是 30 秒——涨得慢一点，别一上来
@@ -2582,7 +2608,7 @@ impl Drop for HostPermit {
 static HOST_LIMITS: Mutex<Vec<(String, Arc<HostLimit>)>> = Mutex::new(Vec::new());
 
 fn is_mirror_host(host: &str) -> bool {
-    host.ends_with("bangbang93.com")
+    host == "mod.mcimirror.top" || host.ends_with("bangbang93.com")
         || host.ends_with("sakura.sld.tw")
         || host.ends_with("mangofanfan.cn")
 }
@@ -2946,323 +2972,6 @@ fn fetch_chunked_bytes_counted(
     Ok(Some(out))
 }
 
-/// 分块下载到 `dest`：每段一条线路、多段并行，字节边下边记账。
-///
-/// 返回 `Ok(true)` 表示已经写成 `dest`；`Ok(false)` 表示「不支持 / 失败」，
-/// 调用方退回单流下载（不报错，免得服务器不认 Range 就装不了）。
-/// PCL 式自适应分段：一开始只开一条线程，速度掉到峰值 85% 以下才把
-/// 剩余最大的那段再从尾部切 40% 出去交给新线程（`ModNet.vb:863-865`）。
-/// 文件小、线路快的时候自然只开一两条，不会像「按大小均分 8 段」那样
-/// 白开一堆连接。
-struct Piece {
-    start: u64,
-    /// 可被管理器往回收（变小）。
-    end: AtomicU64,
-    /// 已经下到哪（闭区间的下一个字节）。
-    cursor: AtomicU64,
-    temp: PathBuf,
-    route: AtomicUsize,
-}
-
-impl Piece {
-    fn remaining(&self) -> u64 {
-        let cursor = self.cursor.load(Ordering::Relaxed);
-        let end = self.end.load(Ordering::Relaxed);
-        if cursor > end {
-            0
-        } else {
-            end - cursor + 1
-        }
-    }
-    fn finished(&self) -> bool {
-        self.cursor.load(Ordering::Relaxed) > self.end.load(Ordering::Relaxed)
-    }
-}
-
-/// 往段文件尾部追加 `[start, end]`。段文件只按自己的起点顺序增长，
-/// 失败时把这一截截掉并退回已记的字节，拼包时不会留下错位内容。
-fn span_append(
-    source: &Http,
-    url: &str,
-    start: u64,
-    end: u64,
-    path: &Path,
-    base: u64,
-    cancel: &CancellationToken,
-    bytes: &AtomicU64,
-    tick: &(impl Fn() + Sync),
-) -> Result<()> {
-    let mut counted = 0u64;
-    let outcome = (|| -> Result<()> {
-        let (mut response, partial) = source.request_span(url, start, end)?;
-        if !partial {
-            return Err(DownloadError::Invalid(format!(
-                "{url}: 服务器不支持分段下载"
-            )));
-        }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| DownloadError::Invalid(format!("写入 {} 失败：{e}", path.display())))?;
-        let want = end - start + 1;
-        let mut chunk = vec![0u8; 262144];
-        let mut written = 0u64;
-        loop {
-            cancel.check()?;
-            let read = response
-                .read(&mut chunk)
-                .map_err(|e| DownloadError::Network(e.to_string()))?;
-            if read == 0 {
-                break;
-            }
-            source.throttle(read as u64);
-            written += read as u64;
-            if written > want {
-                return Err(DownloadError::Integrity(url.to_owned()));
-            }
-            file.write_all(&chunk[..read])
-                .map_err(|e| DownloadError::Invalid(format!("写入 {} 失败：{e}", path.display())))?;
-            counted += read as u64;
-            bytes.fetch_add(read as u64, Ordering::Relaxed);
-            tick();
-        }
-        file.flush()
-            .map_err(|e| DownloadError::Invalid(format!("写入 {} 失败：{e}", path.display())))?;
-        if written != want {
-            return Err(DownloadError::Network(format!(
-                "{url}: 分段只收到 {written}/{want} 字节"
-            )));
-        }
-        Ok(())
-    })();
-    if outcome.is_err() {
-        if counted > 0 {
-            bytes.fetch_sub(counted, Ordering::Relaxed);
-            if let Ok(file) = OpenOptions::new().write(true).open(path) {
-                let _ = file.set_len(base);
-            }
-        }
-    }
-    outcome
-}
-
-/// 一条线程负责一段：每次只请求不超过 `ADAPT_REQUEST`，这样管理器把段尾收回去时，
-/// 最多多下一小截（内容相同，拼包时会被覆盖），不会一直占着已经切出去的部分。
-fn run_piece(
-    piece: &Piece,
-    candidates: &[Url],
-    source: &Http,
-    cancel: &CancellationToken,
-    bytes: &AtomicU64,
-    failed: &AtomicBool,
-    tick: &(impl Fn() + Sync),
-) {
-    let mut route = piece
-        .route
-        .load(Ordering::Relaxed)
-        .min(candidates.len().saturating_sub(1));
-    loop {
-        if failed.load(Ordering::Relaxed) || cancel.is_cancelled() {
-            return;
-        }
-        let cursor = piece.cursor.load(Ordering::Relaxed);
-        let end = piece.end.load(Ordering::Relaxed);
-        if cursor > end {
-            return;
-        }
-        let request_end = (cursor + ADAPT_REQUEST - 1).min(end);
-        let base = cursor - piece.start;
-        let mut done = false;
-        while route < candidates.len() {
-            match span_append(
-                source,
-                candidates[route].as_str(),
-                cursor,
-                request_end,
-                &piece.temp,
-                base,
-                cancel,
-                bytes,
-                tick,
-            ) {
-                Ok(()) => {
-                    piece.route.store(route, Ordering::Relaxed);
-                    done = true;
-                    break;
-                }
-                Err(DownloadError::Cancelled) => return,
-                Err(_) => route += 1,
-            }
-        }
-        if !done {
-            failed.store(true, Ordering::Relaxed);
-            return;
-        }
-        piece.cursor.store(request_end + 1, Ordering::Relaxed);
-    }
-}
-
-fn fetch_chunked_to(
-    url: &str,
-    dest: &Path,
-    size: Option<u64>,
-    cancel: &CancellationToken,
-    source: &Http,
-    bytes: &AtomicU64,
-    budget: &Budget,
-    speed: &AtomicU64,
-    tick: &(impl Fn() + Sync),
-) -> Result<bool> {
-    let total = match size {
-        Some(size) if size >= ADAPT_MIN_FILE => size,
-        _ => match source.probe_size(url)? {
-            Some(size) if size >= ADAPT_MIN_FILE => size,
-            _ => return Ok(false),
-        },
-    };
-    let candidates = source.candidates(url)?;
-    if candidates.is_empty() {
-        return Ok(false);
-    }
-    let part = part_path(dest);
-    if let Some(parent) = part.parent() {
-        fs::create_dir_all(parent).map_err(|e| DownloadError::Core(io_error(parent, e)))?;
-    }
-    let failed = AtomicBool::new(false);
-    let next_id = AtomicUsize::new(0);
-    let mut pieces: Vec<Arc<Piece>> = Vec::new();
-    let mut permits: Vec<Permit> = Vec::new();
-    let new_piece = |start: u64, end: u64| {
-        let id = next_id.fetch_add(1, Ordering::Relaxed);
-        Arc::new(Piece {
-            start,
-            end: AtomicU64::new(end),
-            cursor: AtomicU64::new(start),
-            temp: chunk_temp(&part, id, 0),
-            route: AtomicUsize::new(0),
-        })
-    };
-    thread::scope(|scope| {
-        let first = new_piece(0, total - 1);
-        pieces.push(first.clone());
-        let spawn = |piece: Arc<Piece>| {
-            let failed = &failed;
-            let candidates = &candidates;
-            scope.spawn(move || run_piece(&piece, candidates, source, cancel, bytes, failed, tick));
-        };
-        spawn(first);
-        // 管理器：每 300 ms 看一次整批速度。速度低于「峰值 85%」说明带宽没跑满，
-        // 就把剩余最多的那段从尾部切 40% 出去；到 8 条或没连接名额就停手。
-        let mut peak = 0u64;
-        loop {
-            if cancel.is_cancelled() || failed.load(Ordering::Relaxed) {
-                break;
-            }
-            if pieces.iter().all(|piece| piece.finished()) {
-                break;
-            }
-            thread::sleep(ADAPT_INTERVAL);
-            let current = speed.load(Ordering::Relaxed);
-            peak = peak.max(current);
-            let gate = (peak * 85 / 100).max(ADAPT_FLOOR);
-            if current >= gate || pieces.len() >= ADAPT_MAX_PIECES {
-                continue;
-            }
-            let remaining = pieces
-                .iter()
-                .map(|piece| piece.remaining())
-                .max()
-                .unwrap_or(0);
-            if remaining < 2 * ADAPT_MIN_PIECE {
-                continue;
-            }
-            let Some(permit) = budget.try_acquire() else {
-                continue;
-            };
-            let Some(target) = pieces
-                .iter()
-                .filter(|piece| !piece.finished())
-                .max_by_key(|piece| piece.remaining())
-                .cloned()
-            else {
-                continue;
-            };
-            let remaining = target.remaining();
-            if remaining < 2 * ADAPT_MIN_PIECE {
-                continue;
-            }
-            let carve = remaining * 4 / 10;
-            let old_end = target.end.load(Ordering::Relaxed);
-            // 只切「还没下到」的部分：如果这条线程已经越过切分点，就从它的
-            // 游标处开始，否则两块会重叠下载，进度记两遍、冲过 100%。
-            let cursor = target.cursor.load(Ordering::Relaxed);
-            // 这条线程正在下的那一段最多读到 `cursor + ADAPT_REQUEST - 1`，
-            // 所以切分点必须让开它，否则两块内容重复、进度也会记两遍。
-            let new_start = (old_end - carve + 1).max(cursor + ADAPT_REQUEST);
-            if old_end - new_start + 1 < ADAPT_MIN_PIECE {
-                continue;
-            }
-            target.end.store(new_start - 1, Ordering::Relaxed);
-            let piece = new_piece(new_start, old_end);
-            pieces.push(piece.clone());
-            permits.push(permit);
-            spawn(piece);
-        }
-    });
-    let cleanup = || {
-        for piece in &pieces {
-            let _ = fs::remove_file(&piece.temp);
-        }
-    };
-    if cancel.is_cancelled() {
-        cleanup();
-        let _ = fs::remove_file(&part);
-        cancel.check()?;
-    }
-    if failed.load(Ordering::Relaxed) || pieces.iter().any(|piece| !piece.finished()) {
-        cleanup();
-        let _ = fs::remove_file(&part);
-        return Ok(false);
-    }
-    let mut ordered: Vec<&Arc<Piece>> = pieces.iter().collect();
-    ordered.sort_by_key(|piece| piece.start);
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&part)
-        .map_err(|e| DownloadError::Invalid(format!("写入 {} 失败：{e}", part.display())))?;
-    out.set_len(total)
-        .map_err(|e| DownloadError::Invalid(format!("写入 {} 失败：{e}", part.display())))?;
-    for piece in ordered {
-        let mut chunk = File::open(&piece.temp).map_err(|e| {
-            DownloadError::Invalid(format!("读取 {} 失败：{e}", piece.temp.display()))
-        })?;
-        out.seek(SeekFrom::Start(piece.start))
-            .map_err(|e| DownloadError::Invalid(format!("写入 {} 失败：{e}", part.display())))?;
-        std::io::copy(&mut chunk, &mut out)
-            .map_err(|e| DownloadError::Invalid(format!("写入 {} 失败：{e}", part.display())))?;
-        let _ = fs::remove_file(&piece.temp);
-    }
-    out.flush()
-        .map_err(|e| DownloadError::Invalid(format!("写入 {} 失败：{e}", part.display())))?;
-    drop(out);
-    drop(permits);
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| DownloadError::Core(io_error(parent, e)))?;
-    }
-    fs::rename(&part, dest)
-        .map_err(|e| DownloadError::Invalid(format!("写入 {} 失败：{e}", dest.display())))?;
-    tick();
-    Ok(true)
-}
-
-/// 删掉目标文件和它的临时文件（校验不通过时用）。
-fn discard(dest: &Path) {
-    let _ = fs::remove_file(dest);
-}
-
 /// 单个文件的总超时：留给「慢但一直在动」的链接，又不至于卡到天荒地老。
 /// 按 10 KB/s 的保底速率折算（校园网到 cdn.modrinth.com 实测就只有 15–20 KB/s），
 /// 多给 45 秒握手余量，最多 20 分钟；超时后靠 `.part` 断点续传接着下，不会白跑。
@@ -3274,6 +2983,7 @@ fn transfer_timeout(size: Option<u64>) -> Duration {
 
 fn stream_to(
     url: &str,
+    alternates: &[String],
     part: &Path,
     size: Option<u64>,
     cancel: &CancellationToken,
@@ -3290,20 +3000,22 @@ fn stream_to(
     let mut offset = fs::metadata(part).map(|meta| meta.len()).unwrap_or(0);
     if let Some(size) = size {
         if offset > size {
-            let _ = fs::remove_file(part);
+            fs::remove_file(part).map_err(|e| io_error(part, e))?;
+            bytes.fetch_sub(offset, Ordering::Relaxed);
             offset = 0;
         }
         if offset > 0 && offset == size {
             return Ok(());
         }
     }
-    let (mut response, partial) = match source.request_with(url, Some(offset), Some(timeout)) {
+    let (response, partial) = match source.request_with(url, Some(offset), Some(timeout)) {
         Ok(pair) => pair,
         // 服务器不认这个断点：最常见的是上次中断留下的 `.part` 长度和这次响应对不上，
         // 带 Range 过去直接被 416 Range Not Satisfiable 打回来。丢掉半截文件整份重下，
         // 比让整个安装卡在这里报错强。
         Err(error) if offset > 0 => {
-            let _ = fs::remove_file(part);
+            fs::remove_file(part).map_err(|e| io_error(part, e))?;
+            bytes.fetch_sub(offset, Ordering::Relaxed);
             offset = 0;
             match source.request_with(url, None, Some(timeout)) {
                 Ok(pair) => pair,
@@ -3312,6 +3024,7 @@ fn stream_to(
         }
         Err(error) => return Err(error),
     };
+    let mut response = acceleration::Meter::new(response, url);
     let resume = offset > 0 && partial;
     let mut written = if resume { offset } else { 0 };
     let mut file = if resume {
@@ -3323,6 +3036,9 @@ fn stream_to(
         File::create(part)
             .map_err(|e| DownloadError::Invalid(format!("写入 {} 失败：{e}", part.display())))?
     };
+    if offset > 0 && !partial {
+        bytes.fetch_sub(offset, Ordering::Relaxed);
+    }
     let mut chunk = [0u8; 262144];
     loop {
         cancel.check()?;
@@ -3333,8 +3049,11 @@ fn stream_to(
             break;
         }
         source.throttle(read as u64);
+        if response.lagging(alternates) {
+            return Err(DownloadError::Slow(url.into()));
+        }
         written += read as u64;
-        if written > LIMIT {
+        if written > size.unwrap_or(LIMIT).min(FILE_LIMIT) {
             return Err(DownloadError::Integrity(url.to_owned()));
         }
         file.write_all(&chunk[..read])
@@ -3347,7 +3066,11 @@ fn stream_to(
     // 否则连接提前断开会被当成下完了。
     if let Some(expected) = size {
         if written != expected {
-            let _ = fs::remove_file(part);
+            // 只在确认删除后撤销计数，否则保留短文件供下一次续传。
+            drop(file);
+            if fs::remove_file(part).is_ok() {
+                bytes.fetch_sub(written, Ordering::Relaxed);
+            }
             return Err(DownloadError::Network(format!(
                 "{url} 连接提前结束（{written}/{expected} 字节）"
             )));
@@ -4028,6 +3751,8 @@ fn stream_once<S: Source>(
     on_downloaded: &(dyn Fn(u64) + Sync),
     tolerate_slow: bool,
 ) -> Result<()> {
+    let _permit = acceleration::global().acquire(cancel)?;
+    cancel.check()?;
     let gate = host_gate(&a.url);
     let existing = fs::metadata(part).map(|meta| meta.len()).unwrap_or(0);
     let resume = existing > 0 && !a.size.is_some_and(|size| existing >= size);
@@ -4246,6 +3971,8 @@ fn write_segment<S: Source>(
     on_downloaded: &(dyn Fn(u64) + Sync),
 ) -> Result<bool> {
     // 每段都要占一台主机的一个连接名额：段数再多，总连接仍由 `HostLimit` 管。
+    let _permit = acceleration::global().acquire(cancel)?;
+    cancel.check()?;
     let gate = host_gate(&a.url);
     let (mut reader, appended) = source.open_from(&a.url, start)?;
     // 第一段从 0 开始，服务器不会回 206，此时整包读取也是对的。

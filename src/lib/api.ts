@@ -495,6 +495,7 @@ export type Settings = {
   showSplash: boolean;
   /** 下载源策略：有镜像的文件按它处理；没有镜像的一律走官方。 */
   downloadStrategy: DownloadStrategy;
+  acceleration: string;
   /** 最大线程数：同时下载的线程上限（1–256，PCL 同款，默认 64）。 */
   concurrentDownloads: number;
   /** 隔离模式：always = 每个版本自己的 mods/存档（默认），auto = 目录里有 mods/saves 才隔离，
@@ -1183,6 +1184,10 @@ export const api = {
       defaultDir,
       taskId,
     }),
+  downloadStats: () => invoke<{
+    active: number; limit: number; hits: number; saved: number; bytes: number;
+    routes: { host: string; speed: number; slow: boolean }[];
+  }>("download_stats"),
   modrinthDownload: (
     url: string,
     dir: string,
@@ -1192,10 +1197,12 @@ export const api = {
     format?: number,
     taskId?: number,
     fileSize?: number,
+    fileSha1?: string | null,
   ) =>
     invoke<string>("modrinth_download", {
       taskId,
       fileSize,
+      fileSha1,
       url,
       dir,
       fileName,
@@ -1677,6 +1684,7 @@ export interface MrVersion {
   fileName: string;
   fileUrl: string;
   fileSize: number;
+  fileSha1?: string | null;
   /// 这个文件声明的前置（Modrinth 精确到版本；CurseForge 是最新文件的那份）。
   dependencies?: {
     versionId: string | null;

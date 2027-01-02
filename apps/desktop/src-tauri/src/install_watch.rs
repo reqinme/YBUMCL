@@ -122,11 +122,12 @@ pub fn watch(
         state: Mutex::new(State::default()),
         finished: AtomicBool::new(false),
     });
-    let guard = reporter.clone();
+    let weak = Arc::downgrade(&reporter);
     std::thread::spawn(move || {
         let mut warned = false;
         loop {
             std::thread::sleep(Duration::from_secs(10));
+            let Some(guard) = weak.upgrade() else { return };
             if guard.finished.load(Ordering::Relaxed) {
                 return;
             }
@@ -186,6 +187,11 @@ pub fn stage_label(stage: &str) -> &'static str {
         "modloader-install" => "运行加载器处理器",
         "modloader-verify" => "校验加载器产物",
         "modloader-publish" => "写入版本信息",
+        "instance-vanilla" => "准备原版文件",
+        "instance-wait" => "等待原版文件",
+        "instance-loader" => "安装加载器",
+        "instance-merge" => "合并实例",
+        "instance-finalize" => "整理实例缓存",
         "complete" => "完成",
         "cancelled" => "已取消",
         "failed" => "失败",

@@ -50,7 +50,13 @@ impl Tracker {
             }
             return progress;
         }
-        if stage.starts_with("modloader-") {
+        if stage == "instance-loader" {
+            self.vanilla = 1.0;
+        } else if stage == "instance-merge" {
+            return finish(progress, 98.0, &mut self.last);
+        } else if stage == "instance-finalize" {
+            return finish(progress, 99.0, &mut self.last);
+        } else if stage.starts_with("modloader-") {
             if !self.has_loaders {
                 return progress;
             }
@@ -80,7 +86,7 @@ impl Tracker {
 }
 
 fn finish(mut progress: InstallProgress, overall: f64, last: &mut f64) -> InstallProgress {
-    let next = overall.clamp(*last, 100.0);
+    let next = overall.min(99.0).max(*last);
     *last = next;
     progress.percent = Some(next);
     progress
@@ -150,6 +156,18 @@ mod tests {
         assert!(installing > 80.0 && installing < 100.0, "{installing}");
         let done = tracker.observe(progress("complete", None));
         assert_eq!(done.percent, Some(100.0));
+    }
+
+    #[test]
+    fn only_final_completion_reaches_one_hundred() {
+        for loaders in [false, true] {
+            let mut tracker = Tracker::new(loaders);
+            for stage in ["downloading", "instance-merge", "instance-finalize"] {
+                let out = tracker.observe(progress(stage, Some(100.0)));
+                assert!(out.percent.unwrap() < 100.0);
+            }
+            assert_eq!(tracker.observe(progress("complete", None)).percent, Some(100.0));
+        }
     }
 
     #[test]

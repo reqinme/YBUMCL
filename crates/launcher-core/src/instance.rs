@@ -171,7 +171,10 @@ pub fn install_instance(
         None
     };
     merge::mark_incomplete(&root, &name)?;
-    let result = build_instance(&request, &root, &game, &name, &parts, &cancel, &progress);
+    // 子安装器的终态只属于当前步骤，实例提交或回滚后才结束整张任务卡。
+    let result = build_instance(&request, &root, &game, &name, &parts, &cancel, &|step| {
+        forward_step(&progress, step);
+    });
     match &result {
         Ok(_) => {
             merge::clear_incomplete(&root, &name);
@@ -213,7 +216,29 @@ pub fn install_instance(
             }
         }
     }
+    let stage = match &result {
+        Ok(_) => "complete",
+        Err(DownloadError::Cancelled) => "cancelled",
+        Err(_) => "failed",
+    };
+    event(&progress, &name, stage, "", 0, 0, 0);
     result
+}
+
+fn forward_step(progress: &impl Fn(InstallProgress), step: InstallProgress) {
+    if !matches!(step.stage.as_str(), "complete" | "failed" | "cancelled") {
+        progress(step);
+    }
+}
+
+#[test]
+fn child_terminals_do_not_end_instance_progress() {
+    let stages = std::cell::RefCell::new(Vec::new());
+    let report = |step: InstallProgress| stages.borrow_mut().push(step.stage);
+    for stage in ["complete", "instance-loader", "failed", "cancelled", "instance-merge"] {
+        event(&|step| forward_step(&report, step), "TFC", stage, "", 0, 0, 0);
+    }
+    assert_eq!(stages.into_inner(), ["instance-loader", "instance-merge"]);
 }
 
 fn build_instance(
@@ -554,6 +579,7 @@ fn build_instance(
     }
     // 租约只保护安装过程：清理阶段要把它们放掉，否则「我自己还占着」会让下面的
     // `base_busy` 判断永远为真，LabyMod 的 profile 外壳就永远删不掉。
+    event(progress, name, "instance-finalize", "", 0, 0, 0);
     drop(shell_leases);
     // 4. 中间产物清理：外壳挪进 `cache/loaders/`（工具页里能看到、能清）。
     //    不直接删，是因为同一个加载器组合重装时还能用；LabyMod 的外壳带一份客户端
@@ -585,7 +611,6 @@ fn build_instance(
     if flat {
         let _ = merge::sweep_vanilla_scaffolds(root);
     }
-    event(progress, name, "complete", "", 0, 0, 0);
     Ok(summary)
 }
 

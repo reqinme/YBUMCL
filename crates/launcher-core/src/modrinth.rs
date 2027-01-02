@@ -208,6 +208,8 @@ pub struct MrVersion {
     pub file_name: String,
     pub file_url: String,
     pub file_size: u64,
+    #[serde(default)]
+    pub file_sha1: Option<String>,
     /// 这个版本自己声明的依赖（Modrinth 的 `dependencies`；CurseForge 由 `relationType` 归一化）。
     #[serde(default)]
     pub dependencies: Vec<MrDependency>,
@@ -569,6 +571,7 @@ pub fn versions(project: &str, game: Option<&str>, loader: Option<&str>) -> Resu
                     .to_owned(),
                 file_name: file["filename"].as_str().unwrap_or_default().to_owned(),
                 file_url: file["url"].as_str().unwrap_or_default().to_owned(),
+                file_sha1: file["hashes"]["sha1"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
                 file_size: file["size"].as_u64().unwrap_or(0),
                 dependencies: dependencies(&item["dependencies"]),
             })

@@ -92,6 +92,8 @@ pub struct Settings {
     /// `mirror-only`、`official-only`。没有镜像路由的文件永远只走官方。
     #[serde(default)]
     pub download_strategy: Option<String>,
+    #[serde(default = "default_acceleration")]
+    pub acceleration: String,
     /// 版本隔离：`all`（默认，每个版本自己的 mods/存档）、`off`（全部共用 .minecraft）。
     #[serde(default = "default_isolation_mode")]
     pub isolation_mode: String,
@@ -219,6 +221,7 @@ impl Default for Settings {
             java_path: String::new(),
             show_splash: true,
             download_strategy: Some("sequential".into()),
+            acceleration: default_acceleration(),
             isolation_mode: "all".into(),
             install_ball_color: default_install_ball_color(),
             effects: default_effects(),
@@ -289,6 +292,8 @@ fn default_install_ball_color() -> String {
     "#a8cc84".into()
 }
 
+fn default_acceleration() -> String { "smart".into() }
+
 fn default_isolation_mode() -> String {
     "all".into()
 }
@@ -354,6 +359,9 @@ impl Settings {
             "1280x720" | "1600x900" | "1920x1080" => self.window_size.clone(),
             _ => "default".into(),
         };
+        if !matches!(self.acceleration.as_str(), "economy" | "smart" | "fast") {
+            self.acceleration = default_acceleration();
+        }
         self.concurrent_downloads = self.concurrent_downloads.clamp(1, 256);
         // 老配置（KB/s）迁到档位；新配置只认档位。
         if self.schema_version < 3 && self.speed_limit > 0 {

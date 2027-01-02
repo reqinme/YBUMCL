@@ -45,6 +45,36 @@
   let view = $state<CategoryId>(initialSection("settings", CATEGORIES, "game"));
   $effect(() => menu(CATEGORIES,view,id => view=id,"settings"));
   let settings = $state<Settings | null>(null);
+  let stats = $state<Awaited<ReturnType<typeof api.downloadStats>> | null>(null);
+  let rate = $state(0);
+  let diagnostics = $state(false);
+  let statsError = $state(false);
+  function byteLabel(n: number) {
+    return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.round(n / 1024) + " KB";
+  }
+  $effect(() => {
+    if (view !== "download" || !diagnostics) return;
+    let active = true;
+    let previous = 0, at = 0;
+    let poll: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      try {
+        const data = await api.downloadStats();
+        if (!active) return;
+        const now = performance.now();
+        rate = at ? Math.max(0, data.bytes - previous) * 1000 / Math.max(1, now - at) : 0;
+        previous = data.bytes;
+        at = now;
+        stats = data;
+        statsError = false;
+      } catch {
+        if (active) statsError = true;
+      }
+      if (active) poll = setTimeout(refresh, 1000);
+    }
+    void refresh();
+    return () => { active = false; clearTimeout(poll); };
+  });
   const stillPlayer = $derived((orbit.enabled ? orbit.appearance.effects : settings?.effects) === "static");
   const themes = [{ id: "original", label: "原版主题" }, { id: "liquid", label: "液态玻璃" }] as const;
   const theme = $derived(currentTheme(orbit.enabled));
@@ -238,6 +268,39 @@
       {#if view === "download"}
     <section class="panel block">
       <h2>下载</h2>
+      <label class="orbit-field">
+        <OrbitFieldIcon name="network" />
+        <span>加速模式</span>
+        <Dropdown label="加速模式" bind:value={settings.acceleration}
+          options={[
+            { value: "economy", label: "节省模式" },
+            { value: "smart", label: "智能加速（推荐）" },
+            { value: "fast", label: "极速模式" }
+          ]} />
+      </label>
+      <p class="dim">{settings.acceleration === "economy" ? "减少网络占用，主下载任务共用 12 个连接，单个资源最多 2 段并行。"
+        : settings.acceleration === "fast" ? "适合稳定宽带，主下载任务共用 64 个连接，单个资源最多 16 段并行。遇到限流可切回智能加速。"
+        : "主下载任务共用 48 个连接，单个资源最多 8 段并行。测速优选会根据近期传输速度调整线路。"}</p>
+      <details class="diagnostics" bind:open={diagnostics}>
+        <summary>下载诊断</summary>
+        {#if statsError}
+          <p class="dim">暂时无法读取下载统计。</p>
+        {:else if stats}
+          <div class="metric"><span>采样速度</span><strong>{byteLabel(rate)}/s</strong></div>
+          <div class="metric"><span>使用中的连接额度</span><span>{stats.active} / {stats.limit}</span></div>
+          <div class="metric"><span>本次启动命中资源缓存 {stats.hits} 次</span><span>节省 {byteLabel(stats.saved)}</span></div>
+          {#each stats.routes as route (route.host)}
+            <div class="metric"><span>{route.host}</span>
+              <span>{route.slow ? "暂时降权" : byteLabel(route.speed) + "/s"}</span>
+            </div>
+          {:else}
+            <p class="dim">暂无线路样本。下载时会自动记录，无需额外测速。</p>
+          {/each}
+          <p class="dim">速度仅统计已接入采样的传输。线路显示近 3 分钟内完成的请求均速估计，不代表网络带宽。</p>
+        {:else}
+          <p class="dim">正在读取下载统计…</p>
+        {/if}
+      </details>
       <div class="grid">
         <label class="orbit-field">
           <OrbitFieldIcon name="download" />
@@ -332,7 +395,7 @@
       <label class="row orbit-field">
         <input type="checkbox" bind:checked={settings.reuseGameFolders} />
         <OrbitFieldIcon name="folder" />
-        <span>复用其它游戏目录里下过的资源</span>
+        <span>复用其它游戏目录和已校验的资源缓存（约 2 GB）</span>
       </label>
     </section>
     <section class="panel block">
@@ -591,6 +654,9 @@
 </div>
 
 <style>
+  .diagnostics { padding: 10px 14px; border: 1px solid var(--border); border-radius: 10px; font-size: 13px; }
+  .diagnostics summary { cursor: pointer; font-weight: 600; }
+  .metric { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; margin: 8px 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   .scope { font-size:13px; color:var(--text-dim); margin:-5px 0 18px; }
   .motion { margin: 16px 0; }
   .player-hint { color:var(--text-dim); font-size:12px; line-height:1.6; margin:6px 0; }

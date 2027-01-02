@@ -713,6 +713,7 @@
   /// 跳下载页：带分类、搜索词、游戏版本，模组再带上加载器（原版实例没有加载器就不带）。
   function downloadsUrl(kind: string, query = "") {
     const params = new URLSearchParams({ mod: query });
+    if (version) params.set("instance", version.id);
     if (kind !== "mods") params.set("kind", kind);
     const game = version?.gameVersion?.trim() ?? "";
     if (game) params.set("mc", game);
@@ -1617,6 +1618,7 @@ function loaderKey(name: string): InstanceLoader["loader"] {
     const query = info?.title?.trim() || item.name.replace(/\.(zip|jar)$/i, "");
     const mc = version?.gameVersion?.trim() ?? "";
     const params = new URLSearchParams({ kind, mod: query, project });
+    if (version) params.set("instance", version.id);
     if (mc) params.set("mc", mc);
     void goto(`/downloads?${params.toString()}`);
   }
@@ -3181,7 +3183,7 @@ function loaderKey(name: string): InstanceLoader["loader"] {
         <div class="mods-tools">
           <button class="btn" onclick={() => void openSub("saves")}>打开文件夹</button>
           <button class="btn" onclick={() => void pasteSaves()}>粘贴文件</button>
-          <button class="btn" onclick={() => goto("/downloads?kind=worlds&mod=")}>下载存档</button>
+          <button class="btn" onclick={() => goto(downloadsUrl("worlds"))}>下载存档</button>
           <button class="btn" onclick={toggleAllSaves}>
             {allSavesPicked ? "取消全选" : "全选"}
           </button>

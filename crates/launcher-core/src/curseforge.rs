@@ -401,6 +401,13 @@ pub fn categories(kind: &str) -> Result<Vec<ContentCategory>> {
 }
 
 /// CurseForge 的文件对象 → 我们的版本结构。`downloadUrl` 常为空，按 PCL 的规则拼。
+fn file_sha1(value: &Value) -> Option<String> {
+    value["hashes"].as_array()?.iter().find(|item|
+        item["algo"].as_u64() == Some(1) ||
+        item["algo"].as_str().is_some_and(|algo| algo.eq_ignore_ascii_case("sha1"))
+    ).map(|item| text(item,"value")).filter(|s| !s.is_empty())
+}
+
 fn version_from(value: &Value) -> MrVersion {
     let id = number(value, "id");
     let file_name = text(value, "fileName");
@@ -448,6 +455,7 @@ fn version_from(value: &Value) -> MrVersion {
         file_name,
         file_url,
         file_size: number(value, "fileLength"),
+        file_sha1: file_sha1(value),
         dependencies: value["dependencies"]
             .as_array()
             .cloned()
@@ -548,18 +556,7 @@ fn pack_file(value: &Value) -> PackFile {
         .filter(|url| !url.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| edge_url(id, &file_name));
-    let sha1 = value["hashes"]
-        .as_array()
-        .and_then(|items| {
-            items.iter().find(|item| {
-                item["algo"].as_u64() == Some(1)
-                    || item["algo"]
-                        .as_str()
-                        .is_some_and(|algo| algo.eq_ignore_ascii_case("sha1"))
-            })
-        })
-        .map(|item| text(item, "value"))
-        .filter(|hash| !hash.is_empty());
+    let sha1 = file_sha1(value);
     let modules = value["modules"]
         .as_array()
         .map(|items| {

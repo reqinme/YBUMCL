@@ -191,6 +191,7 @@ pub fn run() {
             commands::pack_update_restore,
             commands::pack_reinstall,
             commands::cancel_install,
+            commands::download_stats,
             commands::load_settings,
             commands::save_settings,
             commands::download_package,

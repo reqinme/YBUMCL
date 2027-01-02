@@ -320,6 +320,7 @@ fn version_of(pack: &Pack, version: &PackVersion) -> MrVersion {
         file_name: format!("{} {}.zip", pack.name, version.name),
         file_url: String::new(),
         file_size: 0,
+        file_sha1: None,
         dependencies: Vec::new(),
     }
 }
