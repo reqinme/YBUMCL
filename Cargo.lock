@@ -5701,7 +5701,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "ybumcl-desktop"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "encoding_rs",
  "flate2",

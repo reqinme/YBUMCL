@@ -51,7 +51,7 @@ pub fn set_orbit_shape(
         use std::ptr::null_mut;
         use windows_sys::Win32::{
             Foundation::{POINT, RECT},
-            Graphics::Gdi::{ALTERNATE, ClientToScreen, CreatePolyPolygonRgn, DeleteObject, SetWindowRgn},
+            Graphics::Gdi::{ALTERNATE, ClientToScreen, CreatePolyPolygonRgn, DeleteObject, GetWindowRgnBox, SetWindowRgn},
             UI::WindowsAndMessaging::{GetClientRect, GetWindowRect},
         };
 
@@ -63,8 +63,12 @@ pub fn set_orbit_shape(
             return Err("窗口轮廓无效".into());
         }
         unsafe {
-            // 样式变更可能更新客户区，先刷新再计算裁剪坐标。
-            set_frame_policy(hwnd, !polygons.is_empty());
+            // 只有进出环形模式才需要切换 DWM 边框策略，菜单轮廓变化不重设窗口样式。
+            let orbit = !polygons.is_empty();
+            let had_region = GetWindowRgnBox(hwnd, &mut outer) != 0;
+            if orbit != had_region {
+                set_frame_policy(hwnd, orbit);
+            }
             let region = if polygons.is_empty() {
                 null_mut()
             } else {
@@ -85,7 +89,8 @@ pub fn set_orbit_shape(
                 handle
             };
             // Windows takes ownership only on success.
-            if SetWindowRgn(hwnd, region, 1) == 0 {
+            // 同一环形窗口的内容由 WebView 合成，避免为裁剪变化强制重画整个窗口。
+            if SetWindowRgn(hwnd, region, i32::from(orbit != had_region)) == 0 {
                 if !region.is_null() {
                     DeleteObject(region);
                 }

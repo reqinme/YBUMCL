@@ -150,6 +150,9 @@
     const depth = $derived(radius*(left ? .37 : .43));
     // 只在窗口尺寸变化时重算扇块，滚动时绕圆心旋转，图标与文字反向旋转。
     const style = $derived(bounds(tile(base,span,depth)));
+    // 滚动时按钮之间的缝隙也接收滚轮。内缘与圆盘分开，外缘覆盖最远半格的动画。
+    const track = $derived(centered(wedge(radius*1.035-bleed, radius*1.035+depth+bleed, base, 6*step)));
+    const trackClip = $derived(polygon(track));
     let position = $state(0);
     let rolling = $state(false);
     let target=0, velocity=0, previous=0, travel=0, last=-Infinity;
@@ -225,7 +228,8 @@
     function outlines() {
       return tiles.map(t=>outline(base+t.rotation,span,depth));
     }
-    return {center,advance,wheel,key,outlines,get tiles(){return tiles;},get rolling(){return rolling;},
+    return {center,advance,wheel,key,outlines,get track(){return track;},get trackClip(){return trackClip;},
+      get tiles(){return tiles;},get rolling(){return rolling;},
       get style(){return style;},get depth(){return depth;}};
   }
 
@@ -313,18 +317,20 @@
   $effect(() => {
     if (!width || !height) return;
     if (blocked) { setOrbitShape(dialogShape); return; }
-    // SetWindowRgn 会触发系统重绘。运动时只提交一次覆盖轨迹的扇区，静止后恢复逐块点穿。
+    // 连续滚动期间只用固定扇区，停稳后恢复逐块点穿。窗口轮廓不跟随逐帧角度。
     const sweep = (angle:number,span:number,outer:number) =>
       centered(wedge(radius+bleed+0.5,radius*outer+bleed,angle,span));
     const outlines = [frame];
     if (entered) {
-      if (orbit.opening || primaryRail.rolling) outlines.push(sweep(180,108,1.41));
+      if (orbit.opening) outlines.push(sweep(180,108,1.41));
+      else if (primaryRail.rolling) outlines.push(primaryRail.track);
       else outlines.push(...primaryRail.outlines());
       if (turning) outlines.push(sweep(-69,101,1.23));
       else if (orbit.opening) outlines.push(sweep(raised?-90:-48,59,1.23));
       else outlines.push(...top.map((_,i)=>outline((raised ? -90 : -48)+(i-1.5)*15,13.2,radius*.19)));
     }
-    if (!turning && (sliding || secondaryRail.rolling)) outlines.push(sweep(0,110,1.47));
+    if (!turning && sliding) outlines.push(sweep(0,110,1.47));
+    else if (!turning && secondaryRail.rolling) outlines.push(secondaryRail.track);
     else if (expanded && !turning) outlines.push(...secondaryRail.outlines());
     const polygons = outlines.map(poly=>poly.map(([x,y])=>[x/width,y/height]));
     setOrbitShape(polygons);
@@ -338,7 +344,8 @@
     <div class="frame" data-tauri-drag-region></div>
   {/if}
   <div class="rails" class:home class:turning class:masking={sliding || orbit.opening}>
-  <nav class="primary" class:folded={!entered} aria-label="一级菜单" onwheel={primaryRail.wheel} inert={blocked || orbit.opening}>
+  <nav class="primary" class:folded={!entered} style:--track={primaryRail.trackClip}
+    aria-label="一级菜单" onwheel={primaryRail.wheel} inert={blocked || orbit.opening}>
     {#each primaryRail.tiles as t (t.index)}
       {@const i=t.index}
       {@const [path,label,icon]=primary[i]}
@@ -370,7 +377,8 @@
       </button>
     {/each}
   </nav>
-  <nav bind:this={rightNav} class="sub" class:folded={!expanded} aria-label="二级菜单" inert={blocked || home || !expanded || sliding} onwheel={secondaryRail.wheel}>
+  <nav bind:this={rightNav} class="sub" class:folded={!expanded} style:--track={secondaryRail.trackClip}
+    aria-label="二级菜单" inert={blocked || home || !expanded || sliding} onwheel={secondaryRail.wheel}>
     {#each secondaryRail.tiles as tile (tile.index)}
       {@const item=items[tile.index]}
       <button class="secondary" data-index={tile.index} data-glass-angle={tile.rotation} aria-pressed={item.id===orbit.active}
@@ -396,6 +404,9 @@
     opacity:calc(1 - var(--alpha));
   }
   .rails, nav { position:absolute; inset:0; pointer-events:none; }
+  .primary::before, .sub::before {
+    content:""; position:absolute; inset:0; clip-path:var(--track); pointer-events:auto;
+  }
   .rails { z-index:3; }
   .masking { mask-image:radial-gradient(circle,transparent calc(var(--diameter)*.5 - 1px),black calc(var(--diameter)*.5)); }
   .tools.parked { rotate:42deg; }
@@ -403,6 +414,9 @@
   .folded { scale:.68; opacity:0; }
   .tools.folded { scale:.81; }
   @media (prefers-reduced-motion:no-preference) {
+    /* 每侧最多五块。让 WebView 提前合成旋转的按钮和反向旋转的文字，避免首滚时重栅格化。 */
+    :global(html:not([data-fx="static"])) button[data-index] { will-change:transform,opacity; }
+    :global(html:not([data-fx="static"])) button[data-index] .face { will-change:transform; }
     :global(html:not([data-fx="static"])) nav {
       transition:scale 280ms cubic-bezier(.2,.78,.24,1),opacity 160ms ease,rotate 280ms cubic-bezier(.4,0,.2,1);
     }
